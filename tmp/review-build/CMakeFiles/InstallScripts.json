@@ -1,0 +1,8 @@
+{
+	"InstallScripts" : 
+	[
+		"D:/projects/UltrasonicCar/tmp/review-build/cmake_install.cmake",
+		"D:/projects/UltrasonicCar/tmp/review-build/cmake/stm32cubemx/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

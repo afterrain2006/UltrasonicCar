@@ -1,0 +1,6 @@
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:11:6:Ultrasonic_Init	8	static
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:19:6:Ultrasonic_Trigger	16	static
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:64:6:HAL_TIM_IC_CaptureCallback	24	static
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:102:9:Ultrasonic_IsReady	4	static
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:106:7:Ultrasonic_GetDistance	16	static
+D:/projects/UltrasonicCar/Core/Src/ultrasonic.c:130:6:Ultrasonic_Update	24	static,ignoring_inline_asm

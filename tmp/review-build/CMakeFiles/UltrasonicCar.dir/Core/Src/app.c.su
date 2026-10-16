@@ -1,0 +1,4 @@
+D:/projects/UltrasonicCar/Core/Src/app.c:10:6:App_Init	8	static
+D:/projects/UltrasonicCar/Core/Src/app.c:23:13:App_Control	16	static
+D:/projects/UltrasonicCar/Core/Src/app.c:48:6:App_Update	24	static
+D:/projects/UltrasonicCar/Core/Src/app.c:78:20:App_StateToString	16	static

@@ -1,0 +1,99 @@
+T3A6C 000:002.317   SEGGER J-Link V9.42 Log File
+T3A6C 000:002.523   DLL Compiled: May  6 2026 12:25:27
+T3A6C 000:002.534   Logging started @ 2026-10-16 02:09
+T3A6C 000:002.544   Process: D:\STM32\Tools\jlink-gdbserver\9.42.0+st.1\bin\JLink.exe
+T3A6C 000:002.562 - 2.553ms 
+T3A6C 000:002.750 JLINK_EMU_SelectByUSBSN(SerialNo = 63728470)
+T3A6C 000:007.620 - 4.870ms returns 0x00
+T3A6C 000:007.701 JLINK_SetWarnOutHandler(...)
+T3A6C 000:007.714 - 0.019ms 
+T3A6C 000:007.742 JLINK_ExecCommand("SuppressGUI = 1", ...). 
+T3A6C 000:007.753 - 0.013ms returns 0x00
+T3A6C 000:007.769 JLINK_OpenEx(...)
+T3A6C 000:014.127   Firmware: J-Link OB-Mini Plus-CortexM compiled Mar  8 2099 11:15:54
+T3A6C 000:014.705   Firmware: J-Link OB-Mini Plus-CortexM compiled Mar  8 2099 11:15:54
+T3A6C 000:019.070   Hardware: V1.00
+T3A6C 000:019.088   S/N: 63728470
+T3A6C 000:019.092   OEM: SEGGER
+T3A6C 000:019.097   Feature(s): GDB, RDI, FlashBP, FlashDL, JFlash
+T3A6C 000:019.688   Bootloader: (FW returned invalid version)
+T3A6C 000:020.498   TELNET listener socket opened on port 19021
+T3A6C 000:020.594 - 12.816ms returns "O.K."
+T3A6C 000:020.623 JLINK_SetFlashProgProgressCallback(...)
+T3A6C 000:020.632 - 0.007ms 
+T3A6C 000:020.639 JLINK_GetFirmwareString(...)
+T3A6C 000:020.643 - 0.003ms 
+T3A6C 000:020.650 JLINK_GetHardwareVersion()
+T3A6C 000:020.654 - 0.003ms returns 10000
+T3A6C 000:020.667 JLINK_GetHWInfo(...)
+T3A6C 000:020.887 - 0.220ms returns 0
+T3A6C 000:020.902 JLINK_GetSN()
+T3A6C 000:020.906 - 0.004ms returns 63728470
+T3A6C 000:020.918 JLINK_GetAvailableLicense()
+T3A6C 000:023.319 - 2.400ms returns 0x05
+T3A6C 000:023.332 JLINK_GetOEMString(...)
+T3A6C 000:023.346 JLINK_EMU_GetCurrConnectionInfo()
+T3A6C 000:023.640 - 0.296ms returns 0
+T3A6C 000:023.647 JLINK_EMU_HasCapEx(0x00000026)
+T3A6C 000:023.651 - 0.003ms returns 0
+T3A6C 000:023.655 JLINK_GetEmuCaps()
+T3A6C 000:023.659 - 0.003ms returns 0xB8EA5A33
+T3A6C 000:023.663 JLINK_GetEmuCaps()
+T3A6C 000:023.666 - 0.003ms returns 0xB8EA5A33
+T3A6C 000:023.670 JLINK_GetHWStatus(...)
+T3A6C 000:023.856 - 0.185ms returns 0
+T3A6C 000:023.866 JLINK_EMU_HasCapEx(0x00000044)
+T3A6C 000:023.870 - 0.003ms returns 0
+T3A6C 000:023.882 JLINK_DEVICE_GetIndex(sDeviceName = STM32G474VE)
+T3A6C 000:037.089 - 13.206ms returns 11516
+T3A6C 000:037.110 JLINK_ExecCommand("device=STM32G474VE", ...). 
+T3A6C 000:037.984   Flash bank @ 0x08000000: SFL: Parsing sectorization info from ELF file
+T3A6C 000:037.995     FlashDevice.SectorInfo[0]: .SectorSize = 0x00000800, .SectorStartAddr = 0x00000000
+T3A6C 000:038.001   FlashBank @0x08000000: Sectorization info from SFL ELF file ignored because sectorization override from DLL / XML file is active.
+T3A6C 000:038.173   Device "STM32G474VE" selected.
+T3A6C 000:039.631 - 2.520ms returns 0x00
+T3A6C 000:039.648 JLINK_EnableLog(...)
+T3A6C 000:039.652 - 0.004ms 
+T3A6C 000:039.659 JLINK_GetEmuCaps()
+T3A6C 000:039.663 - 0.003ms returns 0xB8EA5A33
+T3A6C 000:039.668 JLINK_TIF_GetAvailable(...)
+T3A6C 000:039.912 - 0.243ms 
+T3A6C 000:039.928 JLINK_TIF_Select(JLINKARM_TIF_SWD)
+T3A6C 000:040.671 - 0.750ms returns 0x00
+T3A6C 000:040.680 JLINK_IsConnected()
+T3A6C 000:040.684 - 0.003ms returns FALSE
+T3A6C 000:040.689 JLINK_SetSpeed(100)
+T3A6C 000:040.916 - 0.227ms 
+T3A6C 000:040.922 JLINK_Connect()
+T3A6C 000:041.126   InitTarget() start
+T3A6C 000:041.136    J-Link Script File: Executing InitTarget()
+T3A6C 000:041.331   SWD selected. Executing JTAG -> SWD switching sequence.
+T3A6C 000:050.235   Error: Failed to initialize DAP.
+T3A6C 000:050.256   Can not attach to CPU. Trying connect under reset.
+T3A6C 000:101.205   SWD selected. Executing JTAG -> SWD switching sequence.
+T3A6C 000:110.603   Error: Failed to initialize DAP.
+T3A6C 000:110.631   Connecting to CPU via connect under reset failed.
+T3A6C 000:161.023   
+  ***** Error: 
+T3A6C 000:161.050   J-Link script file function InitTarget() returned with error code -1
+T3A6C 000:161.059   InitTarget() end - Took 119ms
+T3A6C 000:161.065   Connect failed. Resetting via Reset pin and trying again.
+T3A6C 000:222.630   InitTarget() start
+T3A6C 000:222.658    J-Link Script File: Executing InitTarget()
+T3A6C 000:223.010   SWD selected. Executing JTAG -> SWD switching sequence.
+T3A6C 000:232.140   Error: Failed to initialize DAP.
+T3A6C 000:232.164   Can not attach to CPU. Trying connect under reset.
+T3A6C 000:283.074   SWD selected. Executing JTAG -> SWD switching sequence.
+T3A6C 000:292.205   Error: Failed to initialize DAP.
+T3A6C 000:292.227   Connecting to CPU via connect under reset failed.
+T3A6C 000:342.618   
+  ***** Error: 
+T3A6C 000:342.652   J-Link script file function InitTarget() returned with error code -1
+T3A6C 000:342.663   InitTarget() end - Took 119ms
+T3A6C 000:342.670 - 301.747ms returns 0xFFFFFFFF
+T3A6C 000:342.701 JLINK_IsOpen()
+T3A6C 000:342.706 - 0.004ms returns 0x01
+T3A6C 000:346.893 JLINK_Close()
+T3A6C 000:350.412 - 3.517ms
+T3A6C 000:350.443   
+T3A6C 000:350.447   Closed

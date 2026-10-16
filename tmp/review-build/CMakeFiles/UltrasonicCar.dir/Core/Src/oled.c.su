@@ -1,0 +1,5 @@
+D:/projects/UltrasonicCar/Core/Src/oled.c:56:23:OLED_GetGlyph	16	static
+D:/projects/UltrasonicCar/Core/Src/oled.c:79:19:OLED_Init	56	static
+D:/projects/UltrasonicCar/Core/Src/oled.c:134:19:OLED_WriteLine	168	static
+D:/projects/UltrasonicCar/Core/Src/oled.c:181:19:OLED_Clear	16	static
+D:/projects/UltrasonicCar/Core/Src/oled.c:193:19:OLED_ShowStatus	72	static

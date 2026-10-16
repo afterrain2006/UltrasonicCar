@@ -1,0 +1,3 @@
+D:/projects/UltrasonicCar/Core/Src/motor.c:4:6:Motor_Init	8	static
+D:/projects/UltrasonicCar/Core/Src/motor.c:26:6:Motor_SetSpeed	32	static
+D:/projects/UltrasonicCar/Core/Src/motor.c:93:6:Motor_Stop	8	static
