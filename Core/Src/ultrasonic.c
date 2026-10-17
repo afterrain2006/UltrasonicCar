@@ -1,168 +1,201 @@
 #include "ultrasonic.h"
 #include "tim.h"
 #include "main.h"
-static volatile uint32_t rise_time = 0;
+
+/* TIM2 runs continuously at 1 MHz (one count per microsecond). */
+#define ULTRASONIC_COUNTER_HZ          1000000U
+#define ULTRASONIC_TRIGGER_INTERVAL_MS 60U
+#define ULTRASONIC_TIMEOUT_MS          40U
+#define ULTRASONIC_MIN_PULSE_US        100U
+#define ULTRASONIC_MAX_PULSE_US        25000U
+#define ULTRASONIC_US_PER_CM           58.3f
+#define ULTRASONIC_CAPTURE_FLAGS \
+    (TIM_FLAG_CC1 | TIM_FLAG_CC2 | TIM_FLAG_CC1OF | TIM_FLAG_CC2OF)
+
+typedef enum
+{
+    MEASUREMENT_IDLE,
+    MEASUREMENT_WAITING,
+    MEASUREMENT_READY
+} MeasurementState;
+
+static volatile MeasurementState measurement_state = MEASUREMENT_IDLE;
 static volatile uint32_t pulse_width = 0;
-static volatile uint8_t waiting_fall = 0;
-static volatile uint8_t measurement_ready = 0;
-static uint32_t trigger_time = 0;
-static volatile uint8_t measuring = 0;
 static volatile uint8_t measurement_valid = 0;
+static uint32_t trigger_time = 0;
+
+static void Ultrasonic_PauseCapture(void)
+{
+    __HAL_TIM_DISABLE_IT(&htim2, TIM_IT_CC1 | TIM_IT_CC2);
+    /* Gate the captures, keeping TIM2 running for the TRIG delays. */
+    CLEAR_BIT(htim2.Instance->CCER, TIM_CCER_CC1E | TIM_CCER_CC2E);
+}
+
+static void Ultrasonic_ArmCapture(void)
+{
+    __HAL_TIM_CLEAR_FLAG(&htim2, ULTRASONIC_CAPTURE_FLAGS);
+    SET_BIT(htim2.Instance->CCER, TIM_CCER_CC1E | TIM_CCER_CC2E);
+    /* CCR2 retains the rising edge. Only the falling edge needs an IRQ. */
+    __HAL_TIM_ENABLE_IT(&htim2, TIM_IT_CC1);
+}
+
+static void Ultrasonic_Finish(uint32_t width, uint8_t valid)
+{
+    Ultrasonic_PauseCapture();
+    __HAL_TIM_CLEAR_FLAG(&htim2, ULTRASONIC_CAPTURE_FLAGS);
+    pulse_width = width;
+    measurement_valid = valid;
+    /* Publish last; the foreground must never read a partial result. */
+    measurement_state = MEASUREMENT_READY;
+}
+
+static void Ultrasonic_DelayUs(uint32_t duration)
+{
+    uint32_t start = __HAL_TIM_GET_COUNTER(&htim2);
+    while ((uint32_t)(__HAL_TIM_GET_COUNTER(&htim2) - start) < duration)
+    {
+    }
+}
+
 void Ultrasonic_Init(void)
 {
-    if (HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2) != HAL_OK)
+    RCC_ClkInitTypeDef clocks = {0};
+    uint32_t flash_latency;
+    HAL_RCC_GetClockConfig(&clocks, &flash_latency);
+    uint32_t timer_clock = HAL_RCC_GetPCLK1Freq();
+    if (clocks.APB1CLKDivider != RCC_HCLK_DIV1)
+    {
+        timer_clock *= 2U;
+    }
+
+    /* Own the time base here so CubeMX regeneration cannot change its units. */
+    if (timer_clock < ULTRASONIC_COUNTER_HZ ||
+        timer_clock % ULTRASONIC_COUNTER_HZ != 0U ||
+        timer_clock / ULTRASONIC_COUNTER_HZ > 65536U)
     {
         Error_Handler();
     }
-    trigger_time = HAL_GetTick() - 60U;
+    htim2.Init.Prescaler = timer_clock / ULTRASONIC_COUNTER_HZ - 1U;
+    if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    /* CH2: TI2 direct/rising. CH1: TI2 indirect/falling. */
+    if (HAL_TIM_IC_Start(&htim2, TIM_CHANNEL_2) != HAL_OK ||
+        HAL_TIM_IC_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    Ultrasonic_PauseCapture();
+    __HAL_TIM_CLEAR_FLAG(&htim2, ULTRASONIC_CAPTURE_FLAGS);
+    HAL_GPIO_WritePin(TRIG_GPIO_Port, TRIG_Pin, GPIO_PIN_RESET);
+    pulse_width = 0;
+    measurement_valid = 0;
+    measurement_state = MEASUREMENT_IDLE;
+    trigger_time = HAL_GetTick() - ULTRASONIC_TRIGGER_INTERVAL_MS;
 }
+
 void Ultrasonic_Trigger(void)
 {
-    if (measuring || measurement_ready)
+    uint32_t now = HAL_GetTick();
+    if (measurement_state != MEASUREMENT_IDLE ||
+        (uint32_t)(now - trigger_time) < ULTRASONIC_TRIGGER_INTERVAL_MS)
     {
         return;
     }
 
-    if ((uint32_t)(HAL_GetTick() - trigger_time) < 60U)
-    {
-        return;
-    }
-    waiting_fall = 0;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    Ultrasonic_PauseCapture();
+    pulse_width = 0;
     measurement_valid = 0;
+    trigger_time = now;
+    measurement_state = MEASUREMENT_WAITING;
+    Ultrasonic_ArmCapture();
+    __set_PRIMASK(primask);
 
-    __HAL_TIM_SET_CAPTUREPOLARITY(
-        &htim2,
-        TIM_CHANNEL_2,
-        TIM_INPUTCHANNELPOLARITY_RISING
-    );
-
-    __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_CC2);
-
-    trigger_time = HAL_GetTick();
-    measuring = 1;
-    // 1. TRIG 输出低电平
     HAL_GPIO_WritePin(TRIG_GPIO_Port, TRIG_Pin, GPIO_PIN_RESET);
-    // 2. 等待至少 2μs
-    uint32_t start = __HAL_TIM_GET_COUNTER(&htim2);
-    while ((__HAL_TIM_GET_COUNTER(&htim2) - start) < 2)
-    {
-        // 等待至少 2μs
-    }
-    // 3. TRIG 输出高电平
+    Ultrasonic_DelayUs(2U);
     HAL_GPIO_WritePin(TRIG_GPIO_Port, TRIG_Pin, GPIO_PIN_SET);
-
-    // 4. 使用 TIM2 计数器等待至少 10μs
-    start = __HAL_TIM_GET_COUNTER(&htim2);
-    while ((__HAL_TIM_GET_COUNTER(&htim2) - start) < 10)
-    {
-        // 等待至少 10μs
-    }
-
-    // 5. TRIG 恢复低电平
+    Ultrasonic_DelayUs(10U);
     HAL_GPIO_WritePin(TRIG_GPIO_Port, TRIG_Pin, GPIO_PIN_RESET);
 }
+
 void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
 {
-    if (htim->Instance != TIM2)
+    if (htim->Instance != TIM2 ||
+        htim->Channel != HAL_TIM_ACTIVE_CHANNEL_1 ||
+        measurement_state != MEASUREMENT_WAITING)
+    {
         return;
+    }
 
-    if (htim->Channel != HAL_TIM_ACTIVE_CHANNEL_2)
-        return;
-    if (measuring == 0)
+    /* Freeze both CCRs before checking for lost/overwritten edges. */
+    Ultrasonic_PauseCapture();
+    uint32_t flags = htim->Instance->SR;
+    if ((flags & (TIM_FLAG_CC1OF | TIM_FLAG_CC2OF)) != 0U)
     {
+        Ultrasonic_Finish(0U, 0U);
         return;
     }
-    uint32_t capture = HAL_TIM_ReadCapturedValue(
-        htim,
-        TIM_CHANNEL_2
-    );
 
-    if (waiting_fall == 0)
+    if ((flags & TIM_FLAG_CC2) == 0U)
     {
-        // TODO: 保存上升沿时间
-        rise_time = capture;
-        // TODO: 标记下一次等待下降沿
-        waiting_fall = 1;
-        // TODO: 切换为下降沿捕获
-        __HAL_TIM_SET_CAPTUREPOLARITY(htim, TIM_CHANNEL_2, TIM_INPUTCHANNELPOLARITY_FALLING);
+        /* A stray falling edge is not a complete echo; keep waiting. */
+        Ultrasonic_ArmCapture();
+        return;
     }
-    else
-    {
-        // TODO: 计算脉冲宽度
-        pulse_width = capture - rise_time;
-        measuring = 0;
-        measurement_valid = 1;
-        // TODO: 标记测量完成
-        measurement_ready = 1;
-        // TODO: 重新切换为上升沿捕获
-        __HAL_TIM_SET_CAPTUREPOLARITY(htim, TIM_CHANNEL_2, TIM_INPUTCHANNELPOLARITY_RISING);
-        waiting_fall = 0;
-    }
+
+    uint32_t rise = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2);
+    uint32_t fall = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_1);
+    /* Unsigned subtraction also handles the 32-bit counter wrapping. */
+    uint32_t width = fall - rise;
+    uint8_t valid = (width >= ULTRASONIC_MIN_PULSE_US &&
+                     width <= ULTRASONIC_MAX_PULSE_US);
+    Ultrasonic_Finish(width, valid);
 }
+
 uint8_t Ultrasonic_IsReady(void)
 {
-    return measurement_ready;
+    return measurement_state == MEASUREMENT_READY;
 }
+
 float Ultrasonic_GetDistance(void)
 {
-    if (measurement_ready == 0)
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (measurement_state != MEASUREMENT_READY)
     {
+        __set_PRIMASK(primask);
         return -1.0f;
     }
 
-    // 读取本轮测量结果
     uint32_t width = pulse_width;
     uint8_t valid = measurement_valid;
-
-    // 标记结果已经被读取
-    measurement_ready = 0;
     measurement_valid = 0;
+    measurement_state = MEASUREMENT_IDLE;
+    __set_PRIMASK(primask);
 
-    // 本轮测距失败
-    if (valid == 0)
-    {
-        return -1.0f;
-    }
-
-    // 测距成功，转换为厘米
-    return width / 58.3f;
+    return valid ? width / ULTRASONIC_US_PER_CM : -1.0f;
 }
+
 void Ultrasonic_Update(void)
 {
-    if (measuring &&
-        (uint32_t)(HAL_GetTick() - trigger_time) >= 40U)
+    if (measurement_state != MEASUREMENT_WAITING ||
+        (uint32_t)(HAL_GetTick() - trigger_time) < ULTRASONIC_TIMEOUT_MS)
     {
-        // 保存原来的中断屏蔽状态
-        uint32_t primask = __get_PRIMASK();
-
-        // 进入临界区
-        __disable_irq();
-
-        // 重新检查，防止刚才已被中断处理
-        if (measuring &&
-            (uint32_t)(HAL_GetTick() - trigger_time) >= 40U)
-        {
-            measuring = 0;
-            waiting_fall = 0;
-
-            __HAL_TIM_SET_CAPTUREPOLARITY(
-                &htim2,
-                TIM_CHANNEL_2,
-                TIM_INPUTCHANNELPOLARITY_RISING
-            );
-
-            __HAL_TIM_CLEAR_FLAG(
-                &htim2,
-                TIM_FLAG_CC2 | TIM_FLAG_CC2OF
-            );
-
-            measurement_valid = 0;
-
-            // 最后发布超时结果
-            measurement_ready = 1;
-        }
-
-        // 恢复进入前的中断状态
-        __set_PRIMASK(primask);
+        return;
     }
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    /* A capture IRQ may have completed between the first check and masking. */
+    if (measurement_state == MEASUREMENT_WAITING &&
+        (uint32_t)(HAL_GetTick() - trigger_time) >= ULTRASONIC_TIMEOUT_MS)
+    {
+        Ultrasonic_Finish(0U, 0U);
+    }
+    __set_PRIMASK(primask);
 }

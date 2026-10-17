@@ -1,3 +1,14 @@
-build
+﻿build/
 mx.scratch
-!.settings
+.venv/
+tmp/
+output/
+*.o
+*.elf
+*.hex
+*.map
+*.bin
+!Drivers/**/*.c
+!Drivers/**/*.h
+.DS_Store
+Thumbs.db

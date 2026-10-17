@@ -11,7 +11,7 @@ void Motor_Init(void)
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 0);
     // 2. 启动 TIM1 的四路 PWM
     if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
-    Error_Handler();
+        Error_Handler();
 
     if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2) != HAL_OK)
         Error_Handler();
@@ -36,11 +36,15 @@ void Motor_SetSpeed(int16_t left, int16_t right)
     if (right < -100)
         right = -100;
 
-    // 2. 计算左右电机的 CCR
+    // 左轮安装方向与右轮相反。
+    left = -left;
+
+    // 2. 按 TIM1 实际周期计算占空比，避免修改时钟/ARR 后比例失效
+    uint32_t pwm_period = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
     int16_t left_abs = (left >= 0) ? left : -left;
-    uint32_t left_ccr = left_abs * 1600U / 100U;
+    uint32_t left_ccr = (uint32_t)left_abs * pwm_period / 100U;
     int16_t right_abs = (right >= 0) ? right : -right;
-    uint32_t right_ccr = right_abs * 1600U / 100U;
+    uint32_t right_ccr = (uint32_t)right_abs * pwm_period / 100U;
     // 3. 根据 left 的正负控制 CH1、CH2
     if (left > 0)
     {
