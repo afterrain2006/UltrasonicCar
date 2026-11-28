@@ -1,0 +1,411 @@
+/* 可重复的逻辑和运动仿真。mock 不提供电气、延迟、真实反射或实车命中证据。 */
+#include "app.h"
+#include "debug.h"
+#include "main.h"
+#include "tim.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static const CarConfig defaults = {
+    .kp=4.5f,.kd=0.01f,.speed_percent=40,.track_mm=78,.counts_per_revolution=480,
+    .analog_duty_per_mv=0.04f,.analog_center_mv=1650,.ir_high_is_black=255,
+    .ir_order={0,1,2,3,4,5,6,7}
+};
+
+static void TestInfrared(void)
+{
+    assert(Infrared_Decode(0,&defaults).state == IR_LOST);
+    assert(Infrared_Decode(255,&defaults).state == IR_ALL_BLACK);
+    assert(Infrared_Decode(0x81,&defaults).state == IR_MULTIPLE);
+    assert(Infrared_Decode(0x18,&defaults).error == 0);
+    assert(Infrared_Decode(0x03,&defaults).error == -6);
+    assert(Infrared_Decode(0xc0,&defaults).error == 6);
+    unsigned states[5] = {0};
+    for (unsigned i = 0; i < 256; ++i) {
+        IrReading reading = Infrared_Decode((uint8_t)i,&defaults);
+        assert(reading.black == i && fabsf(reading.error) <= 7);
+        ++states[reading.state];
+    }
+    assert(states[IR_NORMAL] == 35 && states[IR_MULTIPLE] == 219);
+    CarConfig changed = defaults;
+    changed.ir_high_is_black = 0;
+    changed.ir_order[0] = 7;
+    changed.ir_order[7] = 0;
+    assert(Infrared_Decode(0x7f,&changed).error == -7);
+    changed.ir_order[7] = 7;
+    assert(Infrared_Decode(0x7f,&changed).state == IR_FAULT);
+}
+
+static void TestTracking(void)
+{
+    Tracking tracking = {0};
+    WheelDuty duty;
+    IrReading straight = Infrared_Decode(0x18,&defaults);
+    IrReading curve = Infrared_Decode(0x01,&defaults);
+    assert(Tracking_Update(&tracking,DIGITAL_PD,&defaults,straight,UINT32_MAX-1,0,&duty) == TRACK_OK);
+    assert(duty.left_percent == 40 && duty.right_percent == 40);
+    assert(Tracking_Update(&tracking,DIGITAL_PD,&defaults,curve,1,0,&duty) == TRACK_OK);
+    assert(duty.left_percent >= 0 && duty.right_percent <= 100);
+    assert(duty.left_percent < duty.right_percent && (duty.left_percent+duty.right_percent)*0.5f < 40);
+    IrReading lost = Infrared_Decode(0,&defaults);
+    assert(Tracking_Update(&tracking,DIGITAL_PD,&defaults,lost,8,1,&duty) == TRACK_RECOVERING);
+    assert(Tracking_Update(&tracking,DIGITAL_PD,&defaults,lost,18,1+LINE_RECOVERY_MM,&duty) == TRACK_STOP);
+    assert(Tracking_Update(&tracking,DIGITAL_PD,&defaults,lost,8+LINE_RECOVERY_MS,0,&duty) == TRACK_STOP);
+    straight.turn_valid = true;
+    straight.turn_mv = 1850;
+    assert(Tracking_Update(&tracking,ANALOG_DIRECT,&defaults,straight,600,0,&duty) == TRACK_OK);
+    assert(fabsf(duty.left_percent-duty.right_percent-16) < 0.01f);
+}
+
+static void TestEncoder(void)
+{
+    assert(Motor_Delta16(2,65535) == 3);
+    assert(Motor_Delta16(65535,2) == -3);
+    assert(Motor_Delta16(0,32768) == -32768);
+    CarPose pose = {0};
+    Motor_Integrate(&pose,50,50,78);
+    assert(fabsf(pose.x_mm-50) < 0.001f);
+    Motor_Integrate(&pose,-39,39,78);
+    assert(fabsf(pose.heading_rad-1) < 0.001f && fabsf(pose.y_mm) < 0.001f);
+}
+
+static void TestRange(void)
+{
+    RangeReading result = Ultrasonic_Decode(UINT32_MAX-300u,573u);
+    assert(result.state == RANGE_VALID && result.pulse_us == 874 && result.distance_mm == 150);
+    assert(Ultrasonic_Decode(0,40).state == RANGE_BAD_PULSE);
+    assert(Ultrasonic_Decode(0,38000).state == RANGE_NO_ECHO);
+    assert(Ultrasonic_Decode(0,40000).state == RANGE_BAD_PULSE);
+    assert(Ultrasonic_Init());
+    Ultrasonic_Update(60,0);
+    Mock_EchoPulse(2000);
+    Ultrasonic_Update(61,0);
+    assert(Ultrasonic_Read(61).distance_mm == 343);
+    assert(Ultrasonic_Read(61+RANGE_STALE_MS).state == RANGE_STALE);
+    Ultrasonic_Update(120,0);
+    Ultrasonic_Update(165,0);
+    assert(Ultrasonic_Read(165).state == RANGE_TIMEOUT);
+    Ultrasonic_Update(180,0);
+    Ultrasonic_Update(225,0);
+    Ultrasonic_Update(240,0);
+    Ultrasonic_Update(285,0);
+    assert(Ultrasonic_Read(285).state == RANGE_FAULT);
+    Ultrasonic_Update(300,0);
+    Mock_EchoPulse(38000);
+    Ultrasonic_Update(301,0);
+    assert(Ultrasonic_Read(301).state == RANGE_FAULT);
+    Ultrasonic_Update(360,0);
+    Mock_EchoPulse(38000);
+    Ultrasonic_Update(361,0);
+    assert(Ultrasonic_Read(361).state == RANGE_NO_ECHO);
+}
+
+static void StepApp(uint32_t through, uint32_t width_us, bool rolling)
+{
+    while (mock_tick < through) {
+        ++mock_tick;
+        unsigned last_trigger = mock_triggers;
+        if (rolling && Motor_Read()->run_request && mock_tick%ENCODER_PERIOD_MS == 0u) {
+            htim3.Instance->CNT += 2;
+            htim4.Instance->CNT += 2;
+        }
+        App_Update();
+        if (mock_triggers != last_trigger && width_us != 0u) {
+            Mock_EchoPulse(width_us);
+        }
+    }
+}
+
+static void StartApp(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init();
+    StepApp(400,2200,false);
+    assert(Motor_IsStopped());
+}
+
+static void TestLocked(void)
+{
+    StartApp();
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(520,2200,false);
+    assert(App_Status()->state == CAR_IDLE && !Motor_Read()->run_request && mock_pwm_starts == 0);
+    assert(App_DebugEnter() && !App_DebugArm(true));
+    assert((GPIOB->levels & (MCU_RUN_Pin | LASER_EN_Pin)) == 0);
+}
+
+static void TestParking(void)
+{
+    StartApp();
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(410,2200,false);
+    GPIOB->levels &= ~RUN_EN_Pin;
+    StepApp(440,2200,false);
+    assert(App_Status()->state == CAR_IDLE);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(490,2200,true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    StepApp(541,700,true);
+    assert(App_Status()->state == CAR_STOPPING && App_Status()->reason == CAR_REASON_OBSTACLE);
+    assert(htim1.Instance->CCR[0] == 8500 && htim1.Instance->CCR[3] == 8500);
+    StepApp(550,700,false);
+    assert(!Motor_Read()->run_request);
+    StepApp(800,2200,false);
+    assert(App_Status()->buzzer_on && Motor_IsStopped());
+    StepApp(1750,2200,false);
+    assert(App_Status()->state == CAR_WAIT_PROBE && !App_Status()->buzzer_on);
+    StepApp(1800,2200,false);
+    assert(App_Status()->state == CAR_WAIT_PROBE);
+    GPIOB->levels &= ~PROBE_KEY_Pin;
+    StepApp(1810,2200,false);
+    GPIOB->levels |= PROBE_KEY_Pin;
+    StepApp(1850,2200,false);
+    assert(App_Status()->state == CAR_WAIT_PROBE);
+    GPIOB->levels &= ~PROBE_KEY_Pin;
+    StepApp(1880,2200,false);
+    assert(App_Status()->state == CAR_PROBING && !App_Status()->optical_on);
+    App_Stop();
+    StepApp(1900,2200,false);
+    assert(App_Status()->state == CAR_FAULT && !Motor_Read()->run_request);
+}
+
+static void TestDebug(void)
+{
+    StartApp();
+    assert(App_DebugEnter());
+    assert(!App_DebugArm(true) && !App_DebugMotor(10,10));
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(460,2200,false);
+    assert(App_DebugArm(true));
+    assert(!App_DebugMotor(21,20) && !App_DebugServo(20));
+    assert(App_DebugMotor(20,20));
+    StepApp(500,2200,true);
+    assert(Motor_Read()->run_request);
+    assert(!App_SetMode(ANALOG_DIRECT));
+    StepApp(1080,2200,true);
+    assert(!Motor_Read()->run_request);
+    StepApp(1300,2200,false);
+    assert(App_DebugArm(false) && App_SetMode(ANALOG_DIRECT));
+    assert(App_Status()->mode == ANALOG_DIRECT);
+    assert(!App_SetParameter("kp",-1) && !App_SetParameter("kd",NAN));
+    assert(!App_SetParameter("stop_distance",149) && App_SetParameter("kp",5));
+    assert(App_Config()->kp == 5);
+    assert(App_DebugServo(30));
+    assert(!App_DebugArm(true));
+    App_Stop();
+    assert(App_Status()->state == CAR_FAULT && !App_DebugMotor(1,1));
+}
+
+static void TestSerial(void)
+{
+    StartApp();
+    Debug_Init();
+    Mock_UartInput("help\r\nset kp 3.25\n");
+    Debug_Update();
+    assert(strstr(Mock_UartOutput(),"SmartCar G431") != NULL && App_Config()->kp == 3.25f);
+    Mock_UartInput("set kp nan\nmotor 3 3 nope\nstatus\n");
+    Debug_Update();
+    assert(strstr(Mock_UartOutput(),"ERR syntax") != NULL && strstr(Mock_UartOutput(),"state=IDLE") != NULL);
+    Mock_UartInput("set kp -2\nmode analog\n");
+    Debug_Update();
+    assert(App_Config()->kp == 3.25f && App_Status()->mode == ANALOG_DIRECT);
+    Mock_UartInput("\003");
+    Debug_Update();
+    assert(App_Status()->state == CAR_FAULT && strstr(Mock_UartOutput(),"stop_latched") != NULL);
+}
+
+/* 独立模拟器通过四条边求第一处交点，不借用待测拟合器。 */
+static float SyntheticRange(CarPose pose, int16_t servo, TargetModel model)
+{
+    float origin_x = pose.x_mm + CAR_SENSOR_FORWARD_MM*cosf(pose.heading_rad) - model.center.x_mm;
+    float origin_y = pose.y_mm + CAR_SENSOR_FORWARD_MM*sinf(pose.heading_rad) - model.center.y_mm;
+    float local_x = origin_x*cosf(model.yaw_rad)+origin_y*sinf(model.yaw_rad);
+    float local_y = -origin_x*sinf(model.yaw_rad)+origin_y*cosf(model.yaw_rad);
+    float bearing = pose.heading_rad + (float)servo*(CAR_PI/180.0f)-model.yaw_rad;
+    float dx = cosf(bearing), dy = sinf(bearing);
+    float result = 10000;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        float x = (float)sign*TARGET_LENGTH_MM*0.5f;
+        float y = (float)sign*TARGET_WIDTH_MM*0.5f;
+        if (fabsf(dx) > 0.0001f) {
+            float d = (x-local_x)/dx;
+            if (d > 0 && fabsf(local_y+d*dy) <= TARGET_WIDTH_MM*0.5f) {
+                result = fminf(result,d);
+            }
+        }
+        if (fabsf(dy) > 0.0001f) {
+            float d = (y-local_y)/dy;
+            if (d > 0 && fabsf(local_x+d*dx) <= TARGET_LENGTH_MM*0.5f) {
+                result = fminf(result,d);
+            }
+        }
+    }
+    return result;
+}
+
+static void TestTargetGeometry(void)
+{
+    TargetModel actual = {.center={280,6},.yaw_rad=1.54f};
+    Target target = {0};
+    for (int16_t angle = -36; angle <= 36; angle += 3) {
+        float distance = SyntheticRange((CarPose){0},angle,actual);
+        if (distance < TARGET_MAX_SCAN_MM && angle != 6 && angle != -9) {
+            float noise = (float)((angle+36)%5 - 2);
+            target.observations[target.count++] = Target_Observe((CarPose){0},angle,distance+noise);
+        }
+    }
+    target.observations[target.count++] = Target_Observe((CarPose){0},31,95);
+    target.observations[target.count++] = Target_Observe((CarPose){0},-36,360);
+    Target_FitBegin(&target);
+    while (!Target_FitStep(&target,20)) { }
+    printf("model=(%.1f,%.1f,%.2f) inliers=%u\n",(double)target.best.center.x_mm,
+           (double)target.best.center.y_mm,(double)target.best.yaw_rad,target.best.inliers);
+    assert(target.fit_valid && hypotf(target.best.center.x_mm-actual.center.x_mm,
+                                      target.best.center.y_mm-actual.center.y_mm) < 30);
+    assert(fabsf(sinf(target.best.yaw_rad-actual.yaw_rad)) < 0.3f);
+    const float margin = 150;
+    for (unsigned face = 0; face < 4; ++face) {
+        Point start = Target_StopPoint(actual,face);
+        Point destination = Target_StopPoint(actual,(face+2u)%4u);
+        Point center = Target_FaceCenter(actual,face);
+        assert(fabsf(hypotf(start.x_mm-center.x_mm,start.y_mm-center.y_mm)-TARGET_STANDOFF_MM) < 0.01f);
+        TargetRoute route;
+        assert(!Target_SegmentClear(actual,start,destination,margin));
+        assert(Target_FindRoute(actual,start,destination,margin,&route) && route.count >= 3);
+        for (unsigned i = 0; i < route.count; ++i) {
+            assert(Target_SegmentClear(actual,start,route.waypoint[i],margin));
+            start = route.waypoint[i];
+        }
+    }
+    TargetRoute route;
+    assert(!Target_FindRoute(actual,actual.center,(Point){0,0},margin,&route));
+}
+
+static void TestTargetFailures(void)
+{
+    Target target;
+    Target_Start(&target,UINT32_MAX-200,true,true);
+    TargetInput input = {.now_ms=PROBE_TIMEOUT_MS-201,.stopped=true};
+    (void)Target_Update(&target,input);
+    assert(target.phase == TARGET_FAILED && target.failure == TARGET_TIMEOUT);
+    Target_Start(&target,0,true,true);
+    target.phase = TARGET_IDENTIFY;
+    Target_FitBegin(&target);
+    input.now_ms = 10;
+    (void)Target_Update(&target,input);
+    assert(target.phase == TARGET_SCAN && target.scan_failures == 1 && target.scan_step_deg == SCAN_FINE_STEP_DEG);
+    target.scan_failures = SCAN_MAX_RETRIES;
+    target.phase = TARGET_IDENTIFY;
+    (void)Target_Update(&target,input);
+    assert(target.phase == TARGET_FAILED && target.failure == TARGET_WEAK_SCAN);
+    Target_Start(&target,0,false,false);
+    target.phase=TARGET_FIRE;
+    input.motion_allowed=true;
+    input.optical_allowed=false;
+    assert(!Target_Update(&target,input).mark && target.failure == TARGET_INTERLOCK);
+    Target_Start(&target,0,false,true);
+    target.phase=TARGET_MOVE;
+    target.model=(TargetModel){.center={0,0},.yaw_rad=0};
+    target.route.waypoint[0]=(Point){300,0};
+    assert(!Target_Update(&target,input).move && target.failure == TARGET_BLOCKED);
+
+    Target_Start(&target,0,false,true);
+    target.phase=TARGET_MOVE;
+    target.model=(TargetModel){.center={300,600},.yaw_rad=0};
+    target.face=3;
+    target.route.waypoint[0]=(Point){300,0};
+    input.now_ms=300;
+    input.range=(RangeReading){.state=RANGE_VALID,.distance_mm=100,.trigger_ms=300,.angle_deg=0};
+    input.stopped=false;
+    assert(!Target_Update(&target,input).move && target.phase==TARGET_PLAN && target.blockage_seen);
+    input.stopped=true;
+    assert(!Target_Update(&target,input).move && target.failure==TARGET_BLOCKED);
+}
+
+static void TestTargetMission(void)
+{
+    TargetModel actual = {.center={280,6},.yaw_rad=1.54f};
+    Target target;
+    Target_Start(&target,0,false,false);
+    TargetInput input = {.stopped=true,.motion_allowed=true,.optical_allowed=true};
+    TargetOutput output = {.servo_deg=SCAN_MIN_DEG};
+    unsigned emitted_ticks[4] = {0};
+    uint32_t last_motion_ms = 0;
+    for (uint32_t now = TARGET_PERIOD_MS; now < PROBE_TIMEOUT_MS; now += TARGET_PERIOD_MS) {
+        input.now_ms = now;
+        input.stopped = Car_Due(now,last_motion_ms,ENCODER_SETTLED_MS);
+        if (now % RANGE_PERIOD_MS == 0u) {
+            uint32_t seq = input.range.sequence+1;
+            float distance = SyntheticRange(input.pose,output.servo_deg,actual);
+            RangeState state = distance < TARGET_MAX_SCAN_MM && seq % 31u != 0 ? RANGE_VALID : RANGE_NO_ECHO;
+            int noise_mm = (int)(seq % 5u)-2;
+            input.range = (RangeReading){.sequence=seq,.trigger_ms=now,.updated_ms=now,
+                .angle_deg=output.servo_deg,.state=state,
+                .distance_mm=state == RANGE_VALID ? (uint16_t)(distance+(float)noise_mm) : 0};
+        }
+        output = Target_Update(&target,input);
+        assert(!(output.move && output.mark));
+        if (output.mark) {
+            assert(output.buzz && input.stopped);
+            ++emitted_ticks[target.face];
+        }
+        if (output.move) {
+            last_motion_ms=now;
+            Motor_Integrate(&input.pose,output.duty.left_percent*0.07f,output.duty.right_percent*0.07f,78);
+            assert(Target_SegmentClear(actual,(Point){input.pose.x_mm,input.pose.y_mm},
+                                      (Point){input.pose.x_mm,input.pose.y_mm},128.0f));
+        }
+        if (target.phase == TARGET_DONE || target.phase == TARGET_FAILED) {
+            printf("mission t=%lu phase=%s reason=%s visited=%u emitted=%u\n",(unsigned long)now,
+                   Target_PhaseName(target.phase),Target_FailureName(target.failure),target.visited_mask,target.emitted_mask);
+            break;
+        }
+    }
+    assert(target.phase == TARGET_DONE && target.visited_mask == 15 && target.emitted_mask == 15);
+    for (unsigned face = 0; face < 4; ++face) {
+        assert(emitted_ticks[face] == MARK_DURATION_MS/TARGET_PERIOD_MS);
+    }
+}
+
+static void TestSignals(void)
+{
+    unsigned starts = 0, total = 0;
+    bool previous = false;
+    for (unsigned tick = 0; tick < 4000; ++tick) {
+        bool signal = App_BeepPattern(tick);
+        starts += signal && !previous;
+        total += signal;
+        previous = signal;
+    }
+    assert(starts == 9 && total == 3u*(2u*BEEP_SHORT_MS+BEEP_LONG_MS));
+    GPIOB->levels |= LASER_EN_Pin;
+    htim2.Channel = HAL_TIM_ACTIVE_CHANNEL_3;
+    HAL_TIM_OC_DelayElapsedCallback(&htim2);
+    assert((GPIOB->levels & LASER_EN_Pin) == 0);
+    GPIOB->levels |= LASER_EN_Pin | MCU_RUN_Pin | MCU_BUZZ_Pin;
+    App_EmergencyOutputs();
+    assert((GPIOB->levels & (LASER_EN_Pin | MCU_RUN_Pin | MCU_BUZZ_Pin)) == 0);
+    assert((GPIOA->MODER & (GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE11_Msk)) ==
+           (GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE11_Msk));
+}
+
+int main(int argc, char **argv)
+{
+    static const struct { const char *name; void (*run)(void); } tests[] = {
+        {"locked",TestLocked},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
+        {"ranging",TestRange},{"parking",TestParking},{"debug",TestDebug},{"serial",TestSerial},
+        {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},
+        {"target_mission",TestTargetMission},{"signal_timing",TestSignals}
+    };
+    assert(argc == 2);
+    for (unsigned i = 0; i < sizeof tests/sizeof tests[0]; ++i) {
+        if (strcmp(argv[1],tests[i].name) == 0) {
+            tests[i].run();
+            puts(tests[i].name);
+            return 0;
+        }
+    }
+    return 1;
+}
