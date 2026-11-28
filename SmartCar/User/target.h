@@ -21,12 +21,12 @@ typedef struct {
     uint32_t started_ms, phase_ms, servo_since_ms, last_sequence, sample_number, motion_ms, mark_ms;
     uint32_t samples_mm[SCAN_REPEATS];
     unsigned samples, valid_samples, count, face, route_index, scan_failures, replans;
-    uint8_t visited_mask, emitted_mask;
+    uint8_t emitted_mask;
     int16_t servo_deg, scan_end_deg, scan_step_deg;
     float last_remaining_mm;
     TargetPhase phase;
     TargetFailure failure;
-    bool scan_only, dry_run, refine, sweep_started, orient_done, verifying, mark_started;
+    bool scan_only, refine, sweep_started, orient_done, verifying, mark_started;
     bool fit_valid, model_valid, blockage_seen;
 } Target;
 
@@ -35,13 +35,13 @@ typedef struct {
     RangeReading range;
     uint32_t now_ms;
     float optical_offset_deg;
-    bool stopped, motion_allowed, optical_allowed;
+    bool stopped, motion_allowed;
 } TargetInput;
 
-typedef struct { WheelDuty duty; int16_t servo_deg; bool move, mark, buzz; } TargetOutput;
+typedef struct { WheelDuty duty; int16_t servo_deg; bool move, mark; } TargetOutput;
 
-/* now_ms 是系统时基。scan_only 只采样，dry_run 执行四面路线但不申请光源。 */
-void Target_Start(Target *target, uint32_t now_ms, bool scan_only, bool dry_run);
+/* now_ms 是系统时基。scan_only 只做静态扫描和拟合。 */
+void Target_Start(Target *target, uint32_t now_ms, bool scan_only);
 /* 输入含当前位置、回波与安全状态；返回本轮执行器请求，不直接操作硬件。 */
 TargetOutput Target_Update(Target *target, TargetInput input);
 /* 将车体位姿、舵机相对角度（度）和距离（mm）转换为世界坐标观测。 */

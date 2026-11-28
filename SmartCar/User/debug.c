@@ -183,9 +183,9 @@ static void Model(const char *prefix)
 static void TargetStatus(void)
 {
     const Target *target = App_Target();
-    Queue("OK phase=%s failure=%s face=%u visited=%u emitted=%u dry_run=%u samples=%u\r\n",
+    Queue("OK phase=%s failure=%s face=%u emitted=%u samples=%u\r\n",
           Target_PhaseName(target->phase),Target_FailureName(target->failure),target->face,
-          target->visited_mask,target->emitted_mask,target->dry_run,target->count);
+          target->emitted_mask,target->count);
 }
 
 static bool Same(const char *first, const char *second)

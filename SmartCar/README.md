@@ -2,7 +2,7 @@
 
 本工程面向已投板的 STM32G431CBT6 主板和独立刹车板。固件提供八路红外循迹、数字 PD 与模拟备用循迹、HC-SR04 避障停车、舵机扫描、矩形目标识别、四面绕行及串口调试。桌面端能显示遥测并导出 CSV。
 
-默认构建适合检查传感器和串口。它保持电机 PWM 引脚高阻、运行请求为低、指示光源关闭。先按 [实物联调指南](Docs/07_实物联调指南.md) 验证主板制动路径，再选择相应的构建选项。
+固件上电初始化四路电机 PWM 为动态制动电平，保持运行请求为低、光源关闭。循迹需要有效的硬件 `RUN_EN` 启动信号。第一次上电时断开电机与光源，按 [实物联调指南](Docs/07_实物联调指南.md) 核对主板制动路径。
 
 ## 打开和生成工程
 
@@ -19,7 +19,7 @@ cmake --preset Release
 cmake --build --preset Release
 ~~~
 
-固件在 `build/Debug/SmartCar.elf` 或 `build/Release/SmartCar.elf`。首次烧录用默认安全构建。用 ST-LINK 连接 SWDIO、SWCLK、GND 和目标电压参考，在 STM32CubeProgrammer 选择 SWD，加载 ELF、烧录并启用校验。板卡接线和供电需要遵循实际核心板定义。
+固件在 `build/Debug/SmartCar.elf` 或 `build/Release/SmartCar.elf`。用 ST-LINK 连接 SWDIO、SWCLK、GND 和目标电压参考，在 STM32CubeProgrammer 选择 SWD，加载 ELF、烧录并启用校验。板卡接线和供电需要遵循实际核心板定义。
 
 ## 串口与第一次联调
 

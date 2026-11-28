@@ -21,7 +21,6 @@
 #include "tim.h"
 
 /* USER CODE BEGIN 0 */
-#include "config.h"
 
 /* USER CODE END 0 */
 
@@ -453,10 +452,6 @@ void HAL_TIM_MspPostInit(TIM_HandleTypeDef* timHandle)
   if(timHandle->Instance==TIM1)
   {
   /* USER CODE BEGIN TIM1_MspPostInit 0 */
-    /* 二极管制动路径未实测前，保持四个电机引脚为复位高阻。 */
-    if (!(SMARTCAR_MOTOR_INTERLOCK_VERIFIED || SMARTCAR_ENABLE_BENCH_MOTOR_TEST)) {
-      return;
-    }
 
   /* USER CODE END TIM1_MspPostInit 0 */
     __HAL_RCC_GPIOA_CLK_ENABLE();

@@ -9,8 +9,6 @@
 
 static const CarConfig *settings;
 static uint32_t left_progress_ms, right_progress_ms;
-
-#define PWM_PERMITTED (SMARTCAR_MOTOR_INTERLOCK_VERIFIED || SMARTCAR_ENABLE_BENCH_MOTOR_TEST)
 static MotorStatus status;
 static uint16_t left_previous, right_previous;
 static uint32_t last_sample_ms, last_motion_ms, transition_ms;
@@ -18,9 +16,6 @@ static enum { DISABLED, STARTING, ENABLED, BRAKING } phase;
 
 static void WritePwm(float left1, float left2, float right1, float right2)
 {
-    if (!PWM_PERMITTED) {
-        return;
-    }
     htim1.Instance->CR1 |= TIM_CR1_UDIS;
     const float steps = (float)(__HAL_TIM_GET_AUTORELOAD(&htim1) + 1u) * 0.01f;
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (uint32_t)(left1 * steps + 0.5f));
@@ -43,9 +38,10 @@ bool Motor_Init(const CarConfig *config)
     SetRunRequest(false);
     /* 禁止运行时保持四路高，避免主动停止后低电平与二极管注入争用。 */
     WritePwm(100, 100, 100, 100);
+    htim1.Instance->EGR = TIM_EGR_UG;
     const uint32_t channels[] = {TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4};
     for (unsigned i = 0; i < sizeof channels / sizeof channels[0]; ++i) {
-        if (PWM_PERMITTED && HAL_TIM_PWM_Start(&htim1, channels[i]) != HAL_OK) {
+        if (HAL_TIM_PWM_Start(&htim1, channels[i]) != HAL_OK) {
             return false;
         }
     }
@@ -82,7 +78,7 @@ void Motor_Brake(void)
 /* 先在动态制动电平下放行，再等待硬件传播，最后输出目标占空比。 */
 void Motor_Enable(void)
 {
-    if (PWM_PERMITTED && phase == DISABLED && status.encoder_ok) {
+    if (phase == DISABLED && status.encoder_ok) {
         WritePwm(100, 100, 100, 100);
         SetRunRequest(true);
         transition_ms = left_progress_ms = right_progress_ms = HAL_GetTick();
@@ -95,9 +91,7 @@ void Motor_Disable(void)
 {
     Motor_Set(0, 0);
     WritePwm(100, 100, 100, 100);
-    if (PWM_PERMITTED && htim1.Instance == TIM1) {
-        htim1.Instance->EGR = TIM_EGR_UG;
-    }
+    htim1.Instance->EGR = TIM_EGR_UG;
     SetRunRequest(false);
     phase = DISABLED;
 }

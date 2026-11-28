@@ -250,7 +250,9 @@ static void ContinueTarget(uint32_t now, RangeReading range)
         Fault(CAR_REASON_TARGET,now);
         return;
     }
-    if (status.optical_on && (!Motor_IsStopped() || !RunInput() || Motor_Read()->run_request)) {
+    const MotorStatus *motor = Motor_Read();
+    bool stopped = Motor_IsStopped() && !motor->run_request;
+    if (status.optical_on && (!stopped || !RunInput())) {
         Fault(CAR_REASON_INTERLOCK,now);
         return;
     }
@@ -258,14 +260,10 @@ static void ContinueTarget(uint32_t now, RangeReading range)
         return;
     }
     last_target_ms = now;
-    bool permit = !scan_only && SMARTCAR_MOTOR_INTERLOCK_VERIFIED &&
-                  status.hardware_start && RunInput() && Motor_Read()->encoder_ok;
-    bool optical_allowed = permit && SMARTCAR_OPTICAL_MODULE_VERIFIED && Motor_IsStopped() &&
-                           !Motor_Read()->run_request;
+    bool motion_allowed = !scan_only && status.hardware_start && RunInput() && motor->encoder_ok;
     TargetOutput request = Target_Update(&target,(TargetInput){
-        .pose=Motor_Read()->pose,.range=range,.now_ms=now,
-        .optical_offset_deg=settings.laser_offset_deg,.stopped=Motor_IsStopped(),
-        .motion_allowed=permit,.optical_allowed=optical_allowed
+        .pose=motor->pose,.range=range,.now_ms=now,
+        .optical_offset_deg=settings.laser_offset_deg,.stopped=stopped,.motion_allowed=motion_allowed
     });
     servo_requested_deg = request.servo_deg;
     if (target.phase == TARGET_FAILED) {
@@ -287,11 +285,12 @@ static void ContinueTarget(uint32_t now, RangeReading range)
         }
         return;
     }
-    if (request.move && (request.mark || !permit)) {
+    if (((request.move || request.mark) && !motion_allowed) ||
+        (request.mark && (request.move || !stopped))) {
         Fault(CAR_REASON_INTERLOCK,now);
         return;
     }
-    Indicate(request.mark && optical_allowed,request.buzz && optical_allowed);
+    Indicate(request.mark,request.mark);
     if (request.move) {
         Motor_Set(request.duty.left_percent,request.duty.right_percent);
         Motor_Enable();
@@ -304,6 +303,7 @@ static void ContinueDebug(uint32_t now, RangeReading range)
 {
     if (debug_scan) {
         ContinueTarget(now,range);
+        return;
     }
     if (status.debug_armed && Car_Due(now,debug_arm_ms,MOTOR_DEBUG_ARM_MS)) {
         (void)App_DebugArm(false);
@@ -311,7 +311,7 @@ static void ContinueDebug(uint32_t now, RangeReading range)
     if (!status.debug_armed || !debug_move) {
         return;
     }
-    if (Car_Due(now,debug_arm_ms,MOTOR_DEBUG_ARM_MS) || !RunInput() ||
+    if (!RunInput() ||
         !RangeHealthy(range) || (range.state == RANGE_VALID && range.distance_mm <= settings.stop_distance_mm)) {
         (void)App_DebugArm(false);
     } else if (Car_Due(now,debug_command_ms,MOTOR_DEBUG_TIMEOUT_MS)) {
@@ -349,7 +349,7 @@ void App_Update(void)
 
     switch (status.state) {
     case CAR_IDLE:
-        if (run_pressed && run_seen_low && SMARTCAR_MOTOR_INTERLOCK_VERIFIED) {
+        if (run_pressed && run_seen_low) {
             if (Car_Due(now,boot_ms,READY_TIMING_MS) && RangeHealthy(range) &&
                 Infrared_Read()->state == IR_NORMAL) {
                 Tracking_Reset(&tracking);
@@ -370,9 +370,8 @@ void App_Update(void)
         if (!raw_probe && !probe_button.stable) {
             probe_released = true;
         }
-        if (probe_pressed && probe_released && Motor_IsStopped() && status.hardware_start &&
-            SMARTCAR_MOTOR_INTERLOCK_VERIFIED) {
-            Target_Start(&target,now,false,!SMARTCAR_OPTICAL_MODULE_VERIFIED);
+        if (probe_pressed && probe_released && Motor_IsStopped() && status.hardware_start) {
+            Target_Start(&target,now,false);
             State(CAR_PROBING,CAR_REASON_PROBE_KEY,now);
         }
         break;
@@ -406,7 +405,6 @@ bool App_DebugExit(void)
     if (status.state != CAR_DEBUG || !Motor_IsStopped()) {
         return false;
     }
-    debug_scan = false;
     servo_requested_deg = 0;
     State(CAR_IDLE,CAR_REASON_DEBUG_EXIT,HAL_GetTick());
     return true;
@@ -418,8 +416,7 @@ bool App_DebugArm(bool arm)
         return false;
     }
     if (arm) {
-        if (!(SMARTCAR_MOTOR_INTERLOCK_VERIFIED || SMARTCAR_ENABLE_BENCH_MOTOR_TEST) ||
-            !status.hardware_start || !Motor_IsStopped() || debug_scan ||
+        if (!status.hardware_start || !Motor_IsStopped() || debug_scan ||
             servo_requested_deg != 0 || !RangeHealthy(Ultrasonic_Read(HAL_GetTick()))) {
             return false;
         }
@@ -467,7 +464,7 @@ bool App_DebugScan(void)
     if (status.state != CAR_DEBUG || status.debug_armed || debug_scan || !Motor_IsStopped()) {
         return false;
     }
-    Target_Start(&target,HAL_GetTick(),true,true);
+    Target_Start(&target,HAL_GetTick(),true);
     debug_scan = true;
     return true;
 }

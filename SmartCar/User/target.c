@@ -294,9 +294,9 @@ static void BeginSweep(Target *target, uint32_t now, bool refine, bool fine)
     target->phase = TARGET_SCAN;
 }
 
-void Target_Start(Target *target, uint32_t now_ms, bool scan_only, bool dry_run)
+void Target_Start(Target *target, uint32_t now_ms, bool scan_only)
 {
-    *target = (Target){.started_ms=now_ms, .scan_only=scan_only, .dry_run=dry_run};
+    *target = (Target){.started_ms=now_ms, .scan_only=scan_only};
     BeginSweep(target, now_ms, false, false);
 }
 
@@ -544,8 +544,7 @@ static void Align(Target *target, TargetInput input, TargetOutput *output)
 static void Mark(Target *target, TargetInput input, TargetOutput *output)
 {
     uint8_t face = (uint8_t)(1u << target->face);
-    if (!input.stopped || (!target->dry_run && !input.optical_allowed) ||
-        (target->visited_mask & face) != 0u) {
+    if (!input.stopped || (target->emitted_mask & face) != 0u) {
         Fail(target,TARGET_INTERLOCK);
         return;
     }
@@ -554,14 +553,10 @@ static void Mark(Target *target, TargetInput input, TargetOutput *output)
         target->mark_started = true;
     }
     if (!Car_Due(input.now_ms,target->mark_ms,MARK_DURATION_MS)) {
-        output->mark = !target->dry_run;
-        output->buzz = !target->dry_run;
+        output->mark = true;
         return;
     }
-    target->visited_mask |= face;
-    if (!target->dry_run) {
-        target->emitted_mask |= face;
-    }
+    target->emitted_mask |= face;
     target->phase = TARGET_NEXT;
 }
 
@@ -612,7 +607,7 @@ TargetOutput Target_Update(Target *target, TargetInput input)
         Mark(target,input,&output);
         break;
     case TARGET_NEXT:
-        if (target->visited_mask == 0x0fu) {
+        if (target->emitted_mask == 0x0fu) {
             target->phase = TARGET_DONE;
         } else {
             target->face = (target->face+1u)%4u;

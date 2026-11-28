@@ -37,11 +37,6 @@ add_executable(${CMAKE_PROJECT_NAME})
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
 
-# Link directories setup
-target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined library search paths
-)
-
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/app.c
@@ -56,21 +51,6 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     User
-)
-
-option(SMARTCAR_MOTOR_INTERLOCK_VERIFIED "已实测电机及异步制动联锁，允许正常行驶" OFF)
-option(SMARTCAR_ENABLE_BENCH_MOTOR_TEST "允许受限架空电机测试" OFF)
-option(SMARTCAR_OPTICAL_MODULE_VERIFIED "已确认课程指示激光功率与封闭光路" OFF)
-
-if(SMARTCAR_OPTICAL_MODULE_VERIFIED AND NOT SMARTCAR_MOTOR_INTERLOCK_VERIFIED)
-    message(FATAL_ERROR "Optical authorization also requires motor interlock verification")
-endif()
-
-# Add project symbols (macros)
-target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    SMARTCAR_MOTOR_INTERLOCK_VERIFIED=$<BOOL:${SMARTCAR_MOTOR_INTERLOCK_VERIFIED}>
-    SMARTCAR_ENABLE_BENCH_MOTOR_TEST=$<BOOL:${SMARTCAR_ENABLE_BENCH_MOTOR_TEST}>
-    SMARTCAR_OPTICAL_MODULE_VERIFIED=$<BOOL:${SMARTCAR_OPTICAL_MODULE_VERIFIED}>
 )
 
 # Remove wrong libob.a library dependency when using cpp files
