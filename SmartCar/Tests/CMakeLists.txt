@@ -16,6 +16,6 @@ elseif(MSVC)
 endif()
 
 foreach(scenario IN ITEMS startup infrared tracking encoder motor_pwm ranging parking
-        target_geometry target_failures target_mission optical_interlock signal_timing)
+        target_geometry target_failures target_mission optical_interlock full_probe signal_timing)
     add_test(NAME ${scenario} COMMAND test_smartcar ${scenario})
 endforeach()

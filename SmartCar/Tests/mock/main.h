@@ -37,7 +37,7 @@ extern TIM_TypeDef mock_timer1, mock_timer2;
 typedef struct { uint32_t value; bool ready; } ADC_HandleTypeDef;
 
 extern uint32_t mock_tick;
-extern unsigned mock_triggers, mock_pwm_starts;
+extern unsigned mock_triggers, mock_pwm_starts, mock_run_drops, mock_unbraked_run_drops;
 uint32_t HAL_GetTick(void);
 GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *port, uint16_t pin);
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state);
@@ -63,6 +63,10 @@ uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *adc);
 #define __HAL_ADC_GET_FLAG(h,f) ((void)(f),(h)->ready)
 #define __HAL_RCC_GPIOA_IS_CLK_ENABLED() true
 #define __HAL_RCC_GPIOB_IS_CLK_ENABLED() true
+#define GPIO_MODER_MODE8_0 (1u<<16)
+#define GPIO_MODER_MODE9_0 (1u<<18)
+#define GPIO_MODER_MODE10_0 (1u<<20)
+#define GPIO_MODER_MODE11_0 (1u<<22)
 #define GPIO_MODER_MODE8_Msk (3u<<16)
 #define GPIO_MODER_MODE9_Msk (3u<<18)
 #define GPIO_MODER_MODE10_Msk (3u<<20)
@@ -101,4 +105,8 @@ static inline void __set_PRIMASK(uint32_t initial) { (void)initial; }
 #define LASER_EN_Pin (1u<<12)
 #define MCU_RUN_GPIO_Port GPIOB
 #define MCU_RUN_Pin (1u<<13)
+#define MCU_PWM_L1_Pin (1u<<8)
+#define MCU_PWM_L2_Pin (1u<<9)
+#define MCU_PWM_R1_Pin (1u<<10)
+#define MCU_PWM_R2_Pin (1u<<11)
 #endif

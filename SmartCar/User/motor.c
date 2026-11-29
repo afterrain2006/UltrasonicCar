@@ -11,8 +11,7 @@ static const CarConfig *settings;
 static uint32_t left_progress_ms, right_progress_ms;
 static MotorStatus status;
 static uint16_t left_previous, right_previous;
-static uint32_t last_sample_ms, last_motion_ms, transition_ms;
-static enum { DISABLED, STARTING, ENABLED, BRAKING } phase;
+static uint32_t last_sample_ms, last_motion_ms, control_since_ms;
 
 static void WritePwm(float left_in1_percent, float left_in2_percent, float right_in1_percent, float right_in2_percent)
 {
@@ -46,6 +45,7 @@ bool Motor_Init(const CarConfig *config)
             return false;
         }
     }
+    status.braking = true;
     if (HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL) != HAL_OK ||
         HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL) != HAL_OK) {
         return false;
@@ -69,37 +69,48 @@ void Motor_Set(float left_percent, float right_percent)
     }
 }
 
-/* PWM 先置动态制动，等预装载生效后才撤销请求。重复调用不会延迟制动。 */
+/* 普通停车只用 DRV8871 双高制动，保持 MCU_RUN。 */
 void Motor_Brake(void)
 {
-    Motor_Set(0, 0);
-    if (phase == ENABLED || phase == STARTING) {
-        WritePwm(100, 100, 100, 100);
-        transition_ms = last_motion_ms = HAL_GetTick();
-        status.stopped = false;
-        phase = BRAKING;
+    status.requested = (WheelDuty){0};
+    if (status.braking) {
+        return;
     }
-}
 
-/* 先在动态制动电平下放行，再等待硬件传播，最后输出目标占空比。 */
-void Motor_Enable(void)
-{
-    if (phase == DISABLED && status.encoder_ok) {
-        WritePwm(100, 100, 100, 100);
-        SetRunRequest(true);
-        transition_ms = left_progress_ms = right_progress_ms = HAL_GetTick();
-        phase = STARTING;
-    }
-}
-
-/* 立即撤销运行请求，用于联锁失效等条件。在正常路径中调用 Motor_Brake。 */
-void Motor_Disable(void)
-{
-    Motor_Set(0, 0);
     WritePwm(100, 100, 100, 100);
     htim1.Instance->EGR = TIM_EGR_UG;
+    last_motion_ms = HAL_GetTick();
+    status.stopped = false;
+    status.braking = true;
+}
+
+void Motor_TakeControl(void)
+{
+    if (!status.encoder_ok || status.run_request) {
+        return;
+    }
+
+    /* 启动沿通过检查后才放行；先保持双高，再等待刹车板的放行信号稳定。 */
+    Motor_Brake();
+    control_since_ms = HAL_GetTick();
+    SetRunRequest(true);
+}
+
+/* 普通停车后不切换 MCU_RUN，也无需再次等待刹车板切换。 */
+void Motor_Enable(void)
+{
+    if (status.run_request && status.encoder_ok && status.braking) {
+        left_progress_ms = right_progress_ms = HAL_GetTick();
+        status.stopped = false;
+        status.braking = false;
+    }
+}
+
+/* 只用于故障。四路制动值已装载或刚由更新事件装载，才撤销 MCU_RUN。 */
+void Motor_Disable(void)
+{
+    Motor_Brake();
     SetRunRequest(false);
-    phase = DISABLED;
 }
 
 int32_t Motor_Delta16(uint16_t current, uint16_t previous)
@@ -123,7 +134,7 @@ void Motor_Integrate(CarPose *pose, float left_mm, float right_mm, float track_m
     pose->heading_rad = remainderf(pose->heading_rad + turn_rad, 2 * CAR_PI);
 }
 
-static void SampleEncoder(uint32_t now_ms)
+static void SampleEncoder(uint32_t now_ms, bool driving)
 {
     uint32_t elapsed_ms = now_ms - last_sample_ms;
     if (elapsed_ms < ENCODER_PERIOD_MS) {
@@ -140,10 +151,10 @@ static void SampleEncoder(uint32_t now_ms)
         right_delta_counts > ENCODER_MAX_STEP_COUNTS || right_delta_counts < -ENCODER_MAX_STEP_COUNTS) {
         status.encoder_ok = false;
     }
-    if (left_delta_counts != 0 || phase != ENABLED || fabsf(status.requested.left_percent) < CAR_ENCODER_CHECK_DUTY) {
+    if (left_delta_counts != 0 || !driving || fabsf(status.requested.left_percent) < CAR_ENCODER_CHECK_DUTY) {
         left_progress_ms = now_ms;
     }
-    if (right_delta_counts != 0 || phase != ENABLED || fabsf(status.requested.right_percent) < CAR_ENCODER_CHECK_DUTY) {
+    if (right_delta_counts != 0 || !driving || fabsf(status.requested.right_percent) < CAR_ENCODER_CHECK_DUTY) {
         right_progress_ms = now_ms;
     }
     if (now_ms - left_progress_ms >= ENCODER_PROGRESS_TIMEOUT_MS ||
@@ -171,15 +182,14 @@ static void SampleEncoder(uint32_t now_ms)
 void Motor_Update(void)
 {
     const uint32_t now_ms = HAL_GetTick();
-    SampleEncoder(now_ms);
-    if (phase == BRAKING && now_ms - transition_ms >= BRAKE_PWM_SETTLE_MS) {
-        SetRunRequest(false);
-        phase = DISABLED;
+    bool driving = status.run_request && !status.braking &&
+                   now_ms - control_since_ms >= MOTOR_CONTROL_SETTLE_MS;
+    SampleEncoder(now_ms, driving);
+    if (!status.encoder_ok && status.run_request) {
+        Motor_Disable();
+        return;
     }
-    if (phase == STARTING && now_ms - transition_ms >= BRAKE_PWM_SETTLE_MS) {
-        phase = ENABLED;
-    }
-    if (phase == ENABLED) {
+    if (driving) {
         float left_percent = status.requested.left_percent * CAR_LEFT_MOTOR_SIGN;
         float right_percent = status.requested.right_percent * CAR_RIGHT_MOTOR_SIGN;
         float left_in1_percent, left_in2_percent;
@@ -213,7 +223,7 @@ void Motor_Update(void)
 
 bool Motor_IsStopped(void)
 {
-    return phase == DISABLED && status.stopped;
+    return status.braking && status.encoder_ok && status.stopped;
 }
 
 const MotorStatus *Motor_Read(void)

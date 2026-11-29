@@ -90,13 +90,23 @@ void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *timer)
 /* 故障处理器可在初始化尚未完成时调用。直接复位外部许可和声光 GPIO。 */
 void App_EmergencyOutputs(void)
 {
-    if (__HAL_RCC_GPIOA_IS_CLK_ENABLED()) {
-        /* 先让引脚退出复用态，避免异常制动时旧 PWM 顶住二极管注入。 */
-        GPIOA->MODER |= GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE9_Msk |
-                        GPIO_MODER_MODE10_Msk | GPIO_MODER_MODE11_Msk;
+    const uint32_t pwm_mode_mask = GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE9_Msk |
+                                   GPIO_MODER_MODE10_Msk | GPIO_MODER_MODE11_Msk;
+    bool gpio_a_ready = __HAL_RCC_GPIOA_IS_CLK_ENABLED();
+    if (gpio_a_ready) {
+        /* 致命故障不依赖 TIM1。预置 GPIO 高电平，再让四路引脚离开定时器复用。 */
+        HAL_GPIO_WritePin(GPIOA, MCU_PWM_L1_Pin | MCU_PWM_L2_Pin |
+                          MCU_PWM_R1_Pin | MCU_PWM_R2_Pin, GPIO_PIN_SET);
+        GPIOA->MODER = (GPIOA->MODER & ~pwm_mode_mask) |
+                       GPIO_MODER_MODE8_0 | GPIO_MODER_MODE9_0 |
+                       GPIO_MODER_MODE10_0 | GPIO_MODER_MODE11_0;
     }
     if (__HAL_RCC_GPIOB_IS_CLK_ENABLED()) {
         HAL_GPIO_WritePin(GPIOB,LASER_EN_Pin | MCU_RUN_Pin | MCU_BUZZ_Pin | MCU_TRIG_Pin,GPIO_PIN_RESET);
+    }
+    if (gpio_a_ready) {
+        /* 撤销 MCU_RUN 后将四路转为高阻，让外部制动电路接管。 */
+        GPIOA->MODER |= pwm_mode_mask;
     }
 }
 
@@ -240,8 +250,9 @@ static void UpdateProbing(uint32_t now_ms, RangeReading range)
         return;
     }
     const MotorStatus *motor = Motor_Read();
-    bool stopped = Motor_IsStopped() && !motor->run_request;
-    if (status.optical_on && (!stopped || !ReadRunEnable())) {
+    /* MCU_RUN 持续高只表示仍由 MCU 控制。光源依据双高制动和编码器停稳。 */
+    bool stopped = Motor_IsStopped();
+    if (status.optical_on && (!stopped || !motor->run_request || !ReadRunEnable())) {
         EnterFault(CAR_REASON_INTERLOCK,now_ms);
         return;
     }
@@ -249,7 +260,7 @@ static void UpdateProbing(uint32_t now_ms, RangeReading range)
         return;
     }
     last_target_ms = now_ms;
-    bool motion_allowed = status.run_en_confirmed && ReadRunEnable() && motor->encoder_ok;
+    bool motion_allowed = status.run_en_confirmed && ReadRunEnable() && motor->encoder_ok && motor->run_request;
     TargetOutput request = Target_Update(&target,(TargetInput){
         .pose=motor->pose,.range=range,.now_ms=now_ms,
         .optical_offset_deg=settings.laser_offset_deg,.stopped=stopped,.motion_allowed=motion_allowed
@@ -305,7 +316,7 @@ void App_Update(void)
     if (!Motor_Read()->encoder_ok && status.state != CAR_FAULT) {
         EnterFault(CAR_REASON_ENCODER,now_ms);
     }
-    if (!run_en_high && (status.state == CAR_TRACKING || status.state == CAR_PROBING)) {
+    if (!run_en_high && Motor_Read()->run_request) {
         EnterFault(CAR_REASON_RUN_EN,now_ms);
     }
 
@@ -316,6 +327,7 @@ void App_Update(void)
             if (now_ms - boot_ms >= READY_TIMING_MS && IsUsableForwardRange(range) &&
                 Infrared_Read()->state == IR_NORMAL) {
                 tracking = (Tracking){0};
+                Motor_TakeControl();
                 EnterState(CAR_TRACKING,CAR_REASON_START,now_ms);
                 UpdateTracking(now_ms,range);
             } else {
@@ -333,7 +345,8 @@ void App_Update(void)
         if (!probe_key_pressed && !probe_key_input.confirmed_level) {
             probe_key_released = true;
         }
-        if (probe_key_press_edge && probe_key_released && Motor_IsStopped() && status.run_en_confirmed) {
+        if (probe_key_press_edge && probe_key_released && Motor_IsStopped() &&
+            status.run_en_confirmed && Motor_Read()->run_request) {
             Target_Start(&target,now_ms);
             EnterState(CAR_PROBING,CAR_REASON_PROBE_KEY,now_ms);
         }
@@ -348,7 +361,7 @@ void App_Update(void)
         Motor_Brake();
         break;
     }
-    /* 6. 统一推进制动/放行时序，采集编码器，并把本轮请求换成 PWM。 */
+    /* 6. 采集编码器，按本轮请求统一更新 PWM。 */
     Motor_Update();
 }
 

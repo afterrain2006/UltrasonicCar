@@ -34,6 +34,7 @@ typedef struct {
     RangeReading range;
     uint32_t now_ms;
     float optical_offset_deg;
+    /* stopped 依据动态制动和编码器停稳。MCU_RUN 可在正常停车时保持高。 */
     bool stopped, motion_allowed;
 } TargetInput;
 

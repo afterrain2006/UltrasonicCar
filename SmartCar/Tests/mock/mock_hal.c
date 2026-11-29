@@ -10,7 +10,7 @@ TIM_HandleTypeDef htim1 = {.Instance=&mock_timer1}, htim2 = {.Instance=&mock_tim
 TIM_HandleTypeDef htim3 = {.Instance=&timer3}, htim4 = {.Instance=&timer4}, htim15 = {.Instance=&timer15};
 ADC_HandleTypeDef hadc2 = {.value=2048};
 uint32_t mock_tick;
-unsigned mock_triggers, mock_pwm_starts;
+unsigned mock_triggers, mock_pwm_starts, mock_run_drops, mock_unbraked_run_drops;
 
 uint32_t HAL_GetTick(void) { return mock_tick; }
 
@@ -27,6 +27,24 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
             ++mock_triggers;
         }
     } else {
+        if (port == MCU_RUN_GPIO_Port && (port->levels & pin & MCU_RUN_Pin) != 0u) {
+            ++mock_run_drops;
+            /* 在引脚下降沿检查同拍制动值，也允许致命异常时 GPIO 直接驱动双高。 */
+            bool timer_brake = mock_timer1.EGR == TIM_EGR_UG;
+            for (unsigned i = 0; i < 4; ++i) {
+                timer_brake = timer_brake && mock_timer1.CCR[i] == mock_timer1.ARR + 1u;
+            }
+            const uint32_t pwm_pins = MCU_PWM_L1_Pin | MCU_PWM_L2_Pin | MCU_PWM_R1_Pin | MCU_PWM_R2_Pin;
+            const uint32_t mode_mask = GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE9_Msk |
+                                       GPIO_MODER_MODE10_Msk | GPIO_MODER_MODE11_Msk;
+            const uint32_t output_mode = GPIO_MODER_MODE8_0 | GPIO_MODER_MODE9_0 |
+                                         GPIO_MODER_MODE10_0 | GPIO_MODER_MODE11_0;
+            bool gpio_brake = (GPIOA->levels & pwm_pins) == pwm_pins &&
+                              (GPIOA->MODER & mode_mask) == output_mode;
+            if (!timer_brake && !gpio_brake) {
+                ++mock_unbraked_run_drops;
+            }
+        }
         port->levels &= ~pin;
     }
 }

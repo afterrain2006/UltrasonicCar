@@ -77,6 +77,10 @@ static void TestMotorPwm(void)
     /* 前进、反转和零请求验证四路实际 CCR 值，并让放行计时跨过 tick 回绕。 */
     mock_tick = UINT32_MAX - 1u;
     assert(Motor_Init(&defaults));
+    assert(!Motor_Read()->run_request && Motor_Read()->braking);
+    Motor_Enable();
+    assert(!Motor_Read()->run_request && Motor_Read()->braking);
+    Motor_TakeControl();
     Motor_Set(25,-50);
     Motor_Enable();
     Motor_Update();
@@ -98,12 +102,29 @@ static void TestMotorPwm(void)
     for (unsigned i = 0; i < 4; ++i) {
         assert(htim1.Instance->CCR[i] == 8500);
     }
-    mock_tick = BRAKE_PWM_SETTLE_MS;
+    mock_tick = ENCODER_PERIOD_MS;
+    ++htim3.Instance->CNT;
     Motor_Update();
-    assert(!Motor_Read()->run_request && !Motor_IsStopped());
+    assert(Motor_Read()->run_request && !Motor_IsStopped());
     mock_tick = ENCODER_SETTLED_MS;
     Motor_Update();
-    assert(Motor_IsStopped());
+    assert(Motor_Read()->run_request && !Motor_IsStopped());
+    mock_tick = ENCODER_PERIOD_MS + ENCODER_SETTLED_MS;
+    Motor_Update();
+    assert(Motor_IsStopped() && Motor_Read()->braking && mock_run_drops == 0);
+
+    /* 保持 MCU_RUN，原地恢复运动不进入初次接管延时。 */
+    Motor_Set(30,0);
+    Motor_Enable();
+    Motor_Update();
+    assert(Motor_Read()->run_request && !Motor_IsStopped() && mock_run_drops == 0);
+    assert(htim1.Instance->CCR[0] == 2550 && htim1.Instance->CCR[1] == 0);
+    assert(htim1.Instance->CCR[2] == 8500 && htim1.Instance->CCR[3] == 8500);
+
+    htim1.Instance->EGR = 0;
+    Motor_Disable();
+    assert(!Motor_Read()->run_request && Motor_Read()->braking);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
 }
 
 static void TestRange(void)
@@ -180,6 +201,10 @@ static void TestStartup(void)
     App_Update();
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert((GPIOB->levels & (MCU_RUN_Pin | LASER_EN_Pin)) == 0);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(550,2200,false);
+    assert(App_Status()->state == CAR_FAULT && !Motor_Read()->run_request);
 }
 
 static void TestParking(void)
@@ -197,9 +222,9 @@ static void TestParking(void)
     assert(App_Status()->state == CAR_STOPPING && App_Status()->reason == CAR_REASON_OBSTACLE);
     assert(htim1.Instance->CCR[0] == 8500 && htim1.Instance->CCR[3] == 8500);
     StepApp(550,700,false);
-    assert(!Motor_Read()->run_request);
+    assert(Motor_Read()->run_request && Motor_Read()->braking && !Motor_IsStopped());
     StepApp(800,2200,false);
-    assert(App_Status()->buzzer_on && Motor_IsStopped());
+    assert(App_Status()->buzzer_on && Motor_IsStopped() && Motor_Read()->run_request);
     StepApp(1750,2200,false);
     assert(App_Status()->state == CAR_WAIT_PROBE && !App_Status()->buzzer_on);
     StepApp(1800,2200,false);
@@ -212,6 +237,7 @@ static void TestParking(void)
     GPIOB->levels &= ~PROBE_KEY_Pin;
     StepApp(1880,2200,false);
     assert(App_Status()->state == CAR_PROBING && !App_Status()->optical_on);
+    assert(App_Target()->phase == TARGET_SCAN && Motor_Read()->run_request && mock_run_drops == 0);
     GPIOB->levels &= ~RUN_EN_Pin;
     StepApp(1900,2200,false);
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
@@ -377,7 +403,7 @@ static void TestTargetMission(void)
     }
 }
 
-static void TestOpticalInterlock(void)
+static void SimulateProbe(bool interrupt_marking)
 {
     StartApp();
     GPIOB->levels |= RUN_EN_Pin;
@@ -394,10 +420,12 @@ static void TestOpticalInterlock(void)
     const float counts_per_mm = CAR_DEFAULT_COUNTS_PER_REV/(CAR_PI*CAR_WHEEL_DIAMETER_MM);
     float left_counts = (float)htim3.Instance->CNT;
     float right_counts = (float)htim4.Instance->CNT;
-    while (mock_tick < 40000u && App_Status()->state == CAR_PROBING && !App_Status()->optical_on) {
+    bool motion_after_mark = false;
+    while (mock_tick < 1800u + PROBE_TIMEOUT_MS && App_Status()->state == CAR_PROBING) {
         ++mock_tick;
         const MotorStatus *motor = Motor_Read();
-        if (motor->run_request) {
+        if (motor->run_request && !motor->braking) {
+            motion_after_mark |= App_Target()->emitted_mask != 0u;
             left_counts += motor->requested.left_percent * 0.007f * counts_per_mm;
             right_counts += motor->requested.right_percent * 0.007f * counts_per_mm;
             htim3.Instance->CNT = (uint16_t)lroundf(left_counts);
@@ -405,19 +433,51 @@ static void TestOpticalInterlock(void)
         }
         unsigned previous_triggers = mock_triggers;
         App_Update();
+        assert(Motor_Read()->run_request && mock_run_drops == 0);
+        assert((GPIOB->levels & MCU_RUN_Pin) != 0u);
+        if (App_Status()->optical_on) {
+            assert(Motor_IsStopped() && App_Status()->buzzer_on);
+            assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
+            for (unsigned i = 0; i < 4; ++i) {
+                assert(htim1.Instance->CCR[i] == 8500);
+            }
+            if (interrupt_marking) {
+                break;
+            }
+        }
         if (mock_triggers != previous_triggers) {
             float distance = SyntheticRange(Motor_Read()->pose,App_Status()->servo_deg,model);
             uint32_t width = distance <= TARGET_MAX_SCAN_MM ? (uint32_t)lroundf(distance*2000/343) : 38000u;
             Mock_EchoPulse(width);
         }
     }
+    if (!interrupt_marking) {
+        assert(App_Status()->state == CAR_FINISHED && App_Target()->emitted_mask == 15);
+        assert(motion_after_mark && Motor_IsStopped() && Motor_Read()->run_request);
+        StepApp(mock_tick + 4000u,2200,false);
+        assert(App_Status()->state == CAR_FINISHED && Motor_Read()->braking && mock_run_drops == 0);
+        assert((GPIOB->levels & (MCU_RUN_Pin | LASER_EN_Pin | MCU_BUZZ_Pin)) == MCU_RUN_Pin);
+        return;
+    }
+
     assert(App_Status()->state == CAR_PROBING && App_Target()->phase == TARGET_FIRE);
-    assert(Motor_IsStopped() && !Motor_Read()->run_request);
+    assert(Motor_IsStopped() && Motor_Read()->run_request);
     assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
     GPIOB->levels &= ~RUN_EN_Pin;
     App_Update();
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin | MCU_RUN_Pin)) == 0);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
+}
+
+static void TestOpticalInterlock(void)
+{
+    SimulateProbe(true);
+}
+
+static void TestFullProbe(void)
+{
+    SimulateProbe(false);
 }
 
 static void TestSignals(void)
@@ -438,6 +498,7 @@ static void TestSignals(void)
     GPIOB->levels |= LASER_EN_Pin | MCU_RUN_Pin | MCU_BUZZ_Pin;
     App_EmergencyOutputs();
     assert((GPIOB->levels & (LASER_EN_Pin | MCU_RUN_Pin | MCU_BUZZ_Pin)) == 0);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
     assert((GPIOA->MODER & (GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE11_Msk)) ==
            (GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE11_Msk));
 }
@@ -448,7 +509,7 @@ int main(int argc, char **argv)
         {"startup",TestStartup},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
         {"motor_pwm",TestMotorPwm},{"ranging",TestRange},{"parking",TestParking},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},
-        {"target_mission",TestTargetMission},{"optical_interlock",TestOpticalInterlock},{"signal_timing",TestSignals}
+        {"target_mission",TestTargetMission},{"optical_interlock",TestOpticalInterlock},{"full_probe",TestFullProbe},{"signal_timing",TestSignals}
     };
     assert(argc == 2);
     for (unsigned i = 0; i < sizeof tests/sizeof tests[0]; ++i) {

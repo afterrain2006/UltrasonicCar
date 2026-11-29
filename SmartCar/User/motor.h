@@ -8,11 +8,13 @@ typedef struct {
     int64_t left_counts, right_counts;
     float left_mm_s, right_mm_s, travel_mm;
     WheelDuty requested;
-    bool encoder_ok, run_request, stopped;
+    bool encoder_ok, run_request, braking, stopped;
 } MotorStatus;
 
 bool Motor_Init(const CarConfig *config);
 void Motor_Set(float left_percent, float right_percent);
+/* 只在正式启动时接管 MCU_RUN。普通停车后直接用 Motor_Enable 恢复。 */
+void Motor_TakeControl(void);
 void Motor_Brake(void);
 void Motor_Enable(void);
 void Motor_Disable(void);
