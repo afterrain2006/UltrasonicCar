@@ -12,7 +12,7 @@ typedef struct {
 } MotorStatus;
 
 bool Motor_Init(const CarConfig *config);
-void Motor_Set(float left_duty, float right_duty);
+void Motor_Set(float left_percent, float right_percent);
 void Motor_Brake(void);
 void Motor_Enable(void);
 void Motor_Disable(void);

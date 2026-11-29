@@ -1,6 +1,6 @@
 /*
  * 管理 TIM1、运行请求、两路编码器和里程。应用层决定何时允许行驶。
- * app 调用执行接口，target/debug 读取状态。观察 run_request、stopped 和编码器增量。
+ * app 调用执行接口。用 SWD 观察 run_request、stopped 和两轮编码器增量。
  */
 #include "motor.h"
 #include "main.h"
@@ -14,14 +14,15 @@ static uint16_t left_previous, right_previous;
 static uint32_t last_sample_ms, last_motion_ms, transition_ms;
 static enum { DISABLED, STARTING, ENABLED, BRAKING } phase;
 
-static void WritePwm(float left1, float left2, float right1, float right2)
+static void WritePwm(float left_in1_percent, float left_in2_percent, float right_in1_percent, float right_in2_percent)
 {
+    /* 暂停影子寄存器装载，避免 TIM1 在四路 CCR 尚未写完时更新半组 PWM。 */
     htim1.Instance->CR1 |= TIM_CR1_UDIS;
-    const float steps = (float)(__HAL_TIM_GET_AUTORELOAD(&htim1) + 1u) * 0.01f;
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (uint32_t)(left1 * steps + 0.5f));
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, (uint32_t)(left2 * steps + 0.5f));
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (uint32_t)(right1 * steps + 0.5f));
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, (uint32_t)(right2 * steps + 0.5f));
+    const float counts_per_percent = (float)(__HAL_TIM_GET_AUTORELOAD(&htim1) + 1u) * 0.01f;
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, (uint32_t)(left_in1_percent * counts_per_percent + 0.5f));
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, (uint32_t)(left_in2_percent * counts_per_percent + 0.5f));
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, (uint32_t)(right_in1_percent * counts_per_percent + 0.5f));
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, (uint32_t)(right_in2_percent * counts_per_percent + 0.5f));
     htim1.Instance->CR1 &= ~TIM_CR1_UDIS;
 }
 
@@ -57,10 +58,15 @@ bool Motor_Init(const CarConfig *config)
 }
 
 /* 两轮请求以有符号百分比表示。只保存请求，由 Motor_Update 更新硬件。 */
-void Motor_Set(float left_duty, float right_duty)
+void Motor_Set(float left_percent, float right_percent)
 {
-    status.requested.left_percent = isfinite(left_duty) ? Car_Clamp(left_duty, -100, 100) : 0;
-    status.requested.right_percent = isfinite(right_duty) ? Car_Clamp(right_duty, -100, 100) : 0;
+    status.requested = (WheelDuty){0};
+    if (isfinite(left_percent)) {
+        status.requested.left_percent = Car_Clamp(left_percent, -100, 100);
+    }
+    if (isfinite(right_percent)) {
+        status.requested.right_percent = Car_Clamp(right_percent, -100, 100);
+    }
 }
 
 /* PWM 先置动态制动，等预装载生效后才撤销请求。重复调用不会延迟制动。 */
@@ -99,81 +105,109 @@ void Motor_Disable(void)
 int32_t Motor_Delta16(uint16_t current, uint16_t previous)
 {
     uint16_t difference = (uint16_t)(current - previous);
-    return difference < 32768u ? (int32_t)difference : (int32_t)difference - 65536;
+    /* CNT 是 16 位。把模 65536 的增量还原为 [-32768, 32767]。 */
+    if (difference >= 32768u) {
+        return (int32_t)difference - 65536;
+    }
+    return (int32_t)difference;
 }
 
 /* x 向前、y 向左，航向逆时针为正。用转动中点积分本轮左右轮位移（mm）。 */
 void Motor_Integrate(CarPose *pose, float left_mm, float right_mm, float track_mm)
 {
-    float turn = (right_mm - left_mm) / track_mm;
-    float advance = (left_mm + right_mm) * 0.5f;
-    pose->x_mm += advance * cosf(pose->heading_rad + turn * 0.5f);
-    pose->y_mm += advance * sinf(pose->heading_rad + turn * 0.5f);
-    pose->heading_rad = remainderf(pose->heading_rad + turn, 2 * CAR_PI);
+    float turn_rad = (right_mm - left_mm) / track_mm;
+    float advance_mm = (left_mm + right_mm) * 0.5f;
+    /* 用这段转角的中点航向投影位移，保留原来的中点积分近似。 */
+    pose->x_mm += advance_mm * cosf(pose->heading_rad + turn_rad * 0.5f);
+    pose->y_mm += advance_mm * sinf(pose->heading_rad + turn_rad * 0.5f);
+    pose->heading_rad = remainderf(pose->heading_rad + turn_rad, 2 * CAR_PI);
 }
 
-static void SampleEncoder(uint32_t now)
+static void SampleEncoder(uint32_t now_ms)
 {
-    uint32_t elapsed = now - last_sample_ms;
-    if (elapsed < ENCODER_PERIOD_MS) {
+    uint32_t elapsed_ms = now_ms - last_sample_ms;
+    if (elapsed_ms < ENCODER_PERIOD_MS) {
         return;
     }
     uint16_t left = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
     uint16_t right = (uint16_t)__HAL_TIM_GET_COUNTER(&htim4);
-    int32_t left_steps = Motor_Delta16(left, left_previous) * CAR_LEFT_ENCODER_SIGN;
-    int32_t right_steps = Motor_Delta16(right, right_previous) * CAR_RIGHT_ENCODER_SIGN;
+    int32_t left_delta_counts = Motor_Delta16(left, left_previous) * CAR_LEFT_ENCODER_SIGN;
+    int32_t right_delta_counts = Motor_Delta16(right, right_previous) * CAR_RIGHT_ENCODER_SIGN;
     left_previous = left;
     right_previous = right;
-    last_sample_ms = now;
-    if (left_steps > ENCODER_MAX_STEP_COUNTS || left_steps < -ENCODER_MAX_STEP_COUNTS ||
-        right_steps > ENCODER_MAX_STEP_COUNTS || right_steps < -ENCODER_MAX_STEP_COUNTS) {
+    last_sample_ms = now_ms;
+    if (left_delta_counts > ENCODER_MAX_STEP_COUNTS || left_delta_counts < -ENCODER_MAX_STEP_COUNTS ||
+        right_delta_counts > ENCODER_MAX_STEP_COUNTS || right_delta_counts < -ENCODER_MAX_STEP_COUNTS) {
         status.encoder_ok = false;
     }
-    if (left_steps != 0 || phase != ENABLED || fabsf(status.requested.left_percent) < CAR_ENCODER_CHECK_DUTY) {
-        left_progress_ms = now;
+    if (left_delta_counts != 0 || phase != ENABLED || fabsf(status.requested.left_percent) < CAR_ENCODER_CHECK_DUTY) {
+        left_progress_ms = now_ms;
     }
-    if (right_steps != 0 || phase != ENABLED || fabsf(status.requested.right_percent) < CAR_ENCODER_CHECK_DUTY) {
-        right_progress_ms = now;
+    if (right_delta_counts != 0 || phase != ENABLED || fabsf(status.requested.right_percent) < CAR_ENCODER_CHECK_DUTY) {
+        right_progress_ms = now_ms;
     }
-    if (Car_Due(now,left_progress_ms,ENCODER_PROGRESS_TIMEOUT_MS) ||
-        Car_Due(now,right_progress_ms,ENCODER_PROGRESS_TIMEOUT_MS)) {
+    if (now_ms - left_progress_ms >= ENCODER_PROGRESS_TIMEOUT_MS ||
+        now_ms - right_progress_ms >= ENCODER_PROGRESS_TIMEOUT_MS) {
         status.encoder_ok = false;
     }
-    if (left_steps != 0 || right_steps != 0) {
-        last_motion_ms = now;
+    if (left_delta_counts != 0 || right_delta_counts != 0) {
+        last_motion_ms = now_ms;
     }
     const float mm_per_count = CAR_PI * CAR_WHEEL_DIAMETER_MM / settings->counts_per_revolution;
-    float left_mm = (float)left_steps * mm_per_count;
-    float right_mm = (float)right_steps * mm_per_count;
+    float left_mm = (float)left_delta_counts * mm_per_count;
+    float right_mm = (float)right_delta_counts * mm_per_count;
     if (status.encoder_ok) {
-        status.left_counts += left_steps;
-        status.right_counts += right_steps;
-        status.left_mm_s = left_mm * 1000.0f / (float)elapsed;
-        status.right_mm_s = right_mm * 1000.0f / (float)elapsed;
+        status.left_counts += left_delta_counts;
+        status.right_counts += right_delta_counts;
+        status.left_mm_s = left_mm * 1000.0f / (float)elapsed_ms;
+        status.right_mm_s = right_mm * 1000.0f / (float)elapsed_ms;
         status.travel_mm += (fabsf(left_mm) + fabsf(right_mm)) * 0.5f;
         Motor_Integrate(&status.pose, left_mm, right_mm, settings->track_mm);
     }
-    status.stopped = status.encoder_ok && Car_Due(now, last_motion_ms, ENCODER_SETTLED_MS);
+    status.stopped = status.encoder_ok && now_ms - last_motion_ms >= ENCODER_SETTLED_MS;
 }
 
 /* 主循环调用。不可由多个调用者同时写 PWM 或请求运行。 */
 void Motor_Update(void)
 {
-    const uint32_t now = HAL_GetTick();
-    SampleEncoder(now);
-    if (phase == BRAKING && Car_Due(now, transition_ms, BRAKE_PWM_SETTLE_MS)) {
+    const uint32_t now_ms = HAL_GetTick();
+    SampleEncoder(now_ms);
+    if (phase == BRAKING && now_ms - transition_ms >= BRAKE_PWM_SETTLE_MS) {
         SetRunRequest(false);
         phase = DISABLED;
     }
-    if (phase == STARTING && Car_Due(now, transition_ms, BRAKE_PWM_SETTLE_MS)) {
+    if (phase == STARTING && now_ms - transition_ms >= BRAKE_PWM_SETTLE_MS) {
         phase = ENABLED;
     }
     if (phase == ENABLED) {
-        float left = status.requested.left_percent * CAR_LEFT_MOTOR_SIGN;
-        float right = status.requested.right_percent * CAR_RIGHT_MOTOR_SIGN;
-        /* 每轮零请求使用制动，不让一侧在急转弯时无意滑行。 */
-        WritePwm(left == 0 ? 100 : fmaxf(left, 0), left == 0 ? 100 : fmaxf(-left, 0),
-                 right == 0 ? 100 : fmaxf(right, 0), right == 0 ? 100 : fmaxf(-right, 0));
+        float left_percent = status.requested.left_percent * CAR_LEFT_MOTOR_SIGN;
+        float right_percent = status.requested.right_percent * CAR_RIGHT_MOTOR_SIGN;
+        float left_in1_percent, left_in2_percent;
+        float right_in1_percent, right_in2_percent;
+
+        /* DRV8871 双输入：正转调 IN1，反转调 IN2，零请求时双高制动。 */
+        if (left_percent > 0) {
+            left_in1_percent = left_percent;
+            left_in2_percent = 0;
+        } else if (left_percent < 0) {
+            left_in1_percent = 0;
+            left_in2_percent = -left_percent;
+        } else {
+            left_in1_percent = 100;
+            left_in2_percent = 100;
+        }
+
+        if (right_percent > 0) {
+            right_in1_percent = right_percent;
+            right_in2_percent = 0;
+        } else if (right_percent < 0) {
+            right_in1_percent = 0;
+            right_in2_percent = -right_percent;
+        } else {
+            right_in1_percent = 100;
+            right_in2_percent = 100;
+        }
+        WritePwm(left_in1_percent, left_in2_percent, right_in1_percent, right_in2_percent);
     }
 }
 

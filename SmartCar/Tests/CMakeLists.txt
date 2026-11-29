@@ -6,7 +6,7 @@ enable_testing()
 
 add_executable(test_smartcar test_smartcar.c mock/mock_hal.c
     ../User/app.c ../User/motor.c ../User/infrared.c ../User/ultrasonic.c
-    ../User/tracking.c ../User/target.c ../User/debug.c)
+    ../User/tracking.c ../User/target.c)
 target_include_directories(test_smartcar PRIVATE mock ../User)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_smartcar PRIVATE -Wall -Wextra -Wformat=2 -Werror -UNDEBUG)
@@ -15,7 +15,7 @@ elseif(MSVC)
     target_compile_options(test_smartcar PRIVATE /UNDEBUG /utf-8)
 endif()
 
-foreach(scenario IN ITEMS startup infrared tracking encoder ranging parking debug serial
+foreach(scenario IN ITEMS startup infrared tracking encoder motor_pwm ranging parking
         target_geometry target_failures target_mission optical_interlock signal_timing)
     add_test(NAME ${scenario} COMMAND test_smartcar ${scenario})
 endforeach()

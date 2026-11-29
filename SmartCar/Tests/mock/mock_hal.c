@@ -2,9 +2,6 @@
 #include "main.h"
 #include "tim.h"
 #include "adc.h"
-#include "usart.h"
-#include <assert.h>
-#include <string.h>
 
 GPIO_TypeDef mock_port_a, mock_port_b;
 TIM_TypeDef mock_timer1 = {.ARR=8499}, mock_timer2 = {.ARR=UINT32_MAX};
@@ -14,11 +11,6 @@ TIM_HandleTypeDef htim3 = {.Instance=&timer3}, htim4 = {.Instance=&timer4}, htim
 ADC_HandleTypeDef hadc2 = {.value=2048};
 uint32_t mock_tick;
 unsigned mock_triggers, mock_pwm_starts;
-int mock_usart2;
-UART_HandleTypeDef huart2 = {.Instance=USART2};
-static uint8_t *uart_byte;
-static char uart_output[16384];
-static size_t uart_length;
 
 uint32_t HAL_GetTick(void) { return mock_tick; }
 
@@ -86,26 +78,3 @@ HAL_StatusTypeDef HAL_ADCEx_Calibration_Start(ADC_HandleTypeDef *adc, uint32_t m
 HAL_StatusTypeDef HAL_ADC_Start(ADC_HandleTypeDef *adc) { adc->ready=true; return HAL_OK; }
 HAL_StatusTypeDef HAL_ADC_Stop(ADC_HandleTypeDef *adc) { adc->ready=false; return HAL_OK; }
 uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *adc) { adc->ready=false; return adc->value; }
-HAL_StatusTypeDef HAL_UART_Receive_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t count)
-{
-    assert(uart->Instance==USART2 && count==1u);
-    uart_byte = data;
-    return HAL_OK;
-}
-HAL_StatusTypeDef HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t count)
-{
-    assert(uart_length+count < sizeof uart_output);
-    memcpy(uart_output+uart_length,data,count);
-    uart_length += count;
-    uart_output[uart_length]=0;
-    HAL_UART_TxCpltCallback(uart);
-    return HAL_OK;
-}
-void Mock_UartInput(const char *line)
-{
-    for (; *line != 0; ++line) {
-        *uart_byte = (uint8_t)*line;
-        HAL_UART_RxCpltCallback(&huart2);
-    }
-}
-const char *Mock_UartOutput(void) { return uart_output; }

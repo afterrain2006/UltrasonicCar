@@ -6,7 +6,7 @@
 
 enum {
     IR_PERIOD_MS = 1, TRACK_PERIOD_MS = 2, ENCODER_PERIOD_MS = 5,
-    TARGET_PERIOD_MS = 10, SERVO_PERIOD_MS = 20, RANGE_PERIOD_MS = 60, TELEMETRY_PERIOD_MS = 100,
+    TARGET_PERIOD_MS = 10, SERVO_PERIOD_MS = 20, RANGE_PERIOD_MS = 60,
     BUTTON_DEBOUNCE_MS = 25, BRAKE_PWM_SETTLE_MS = 2, ENCODER_SETTLED_MS = 200,
     ENCODER_MAX_STEP_COUNTS = 1000, ENCODER_PROGRESS_TIMEOUT_MS = 850, STOP_TIMEOUT_MS = 2000,
     RANGE_TRIGGER_US = 20, RANGE_MIN_ECHO_US = 115, RANGE_MAX_VALID_ECHO_US = 23200,
@@ -14,10 +14,9 @@ enum {
     RANGE_STALE_MS = 220, RANGE_BAD_FRAMES = 3, RANGE_CLEAN_FRAMES = 2,
     LINE_RECOVERY_MS = 280, LINE_RECOVERY_MM = 45,
     RANGE_DEFAULT_STOP_MM = 150, READY_TIMING_MS = 300,
-    MOTOR_DEBUG_TIMEOUT_MS = 600, MOTOR_DEBUG_ARM_MS = 10000,
     AUTO_STOP_BUZZ_MS = 1000, MARK_DURATION_MS = 10000, PROBE_TIMEOUT_MS = 180000,
     BEEP_SHORT_MS = 120, BEEP_LONG_MS = 360, BEEP_GAP_MS = 160, BEEP_GROUP_GAP_MS = 350,
-    SERVO_CENTER_US = 1500, SERVO_US_PER_DEG = 10, SERVO_LIMIT_DEG = 70, SERVO_POLARITY = 1,
+    SERVO_CENTER_US = 1500, SERVO_US_PER_DEG = 10, SERVO_POLARITY = 1,
     SERVO_SETTLE_MS = 180, SCAN_MIN_DEG = -70, SCAN_MAX_DEG = 70,
     SCAN_COARSE_STEP_DEG = 7, SCAN_FINE_STEP_DEG = 4,
     SCAN_REPEATS = 3, SCAN_CAPACITY = 64, SCAN_MAX_RETRIES = 2,
@@ -45,7 +44,6 @@ enum {
 #define CAR_LASER_LEFT_MM 0.0f
 #define CAR_DEFAULT_LASER_OFFSET_DEG 0.0f
 #define CAR_ENCODER_CHECK_DUTY 9.0f
-#define CAR_DEBUG_MAX_DUTY 20.0f
 #define CAR_TARGET_DRIVE_DUTY 17.0f
 #define CAR_TARGET_TURN_DUTY 14.0f
 #define CAR_HEADING_TOL_RAD 0.09f
@@ -58,6 +56,8 @@ enum {
 #define CAR_LINE_CURVE_ERROR_GAIN 2.1f
 #define CAR_LINE_CURVE_RATE_GAIN 0.035f
 #define CAR_LINE_CURVE_MIN_FACTOR 0.33f
+/* 默认使用数字循迹。需要模拟备用模式时改为 ANALOG_DIRECT 并重新编译。 */
+#define CAR_DEFAULT_TRACKING_MODE DIGITAL_PD
 #define CAR_DEFAULT_KP 4.5f
 #define CAR_DEFAULT_KD 0.01f
 #define CAR_DEFAULT_SPEED_PERCENT 22.0f
@@ -66,10 +66,6 @@ enum {
 #define CAR_ADC_REFERENCE_MV 3300u
 #define CAR_ANALOG_DEFAULT_CENTER_MV 1650
 #define CAR_ANALOG_DEFAULT_GAIN 0.038f
-#define CAR_UART_RX_CAPACITY 128u
-#define CAR_UART_TX_CAPACITY 1024u
-#define CAR_UART_LINE_SIZE 80u
-#define CAR_UART_UPDATE_BUDGET 48u
 
 typedef struct {
     float kp;
@@ -90,12 +86,14 @@ typedef struct { float left_percent, right_percent; } WheelDuty;
 
 static inline float Car_Clamp(float value, float low, float high)
 {
-    return value < low ? low : (value > high ? high : value);
+    if (value < low) {
+        return low;
+    }
+    if (value > high) {
+        return high;
+    }
+    return value;
 }
 
-static inline bool Car_Due(uint32_t now, uint32_t since, uint32_t period)
-{
-    return (uint32_t)(now - since) >= period;
-}
 
 #endif

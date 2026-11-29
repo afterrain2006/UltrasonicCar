@@ -18,5 +18,4 @@ void Ultrasonic_Update(uint32_t now_ms, int16_t angle_deg);
 /* 返回最近发布的一帧。超过配置的最大帧龄时改报 RANGE_STALE。 */
 RangeReading Ultrasonic_Read(uint32_t now_ms);
 RangeReading Ultrasonic_Decode(uint32_t rise_us, uint32_t fall_us);
-const char *Ultrasonic_StateName(RangeState state);
 #endif

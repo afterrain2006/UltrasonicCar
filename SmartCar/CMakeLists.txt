@@ -45,7 +45,6 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/ultrasonic.c
     User/tracking.c
     User/target.c
-    User/debug.c
 )
 
 # Add include paths
@@ -64,5 +63,5 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 )
 
 set_source_files_properties(User/app.c User/motor.c User/infrared.c User/ultrasonic.c
-    User/tracking.c User/target.c User/debug.c
+    User/tracking.c User/target.c
     PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wformat=2;-Wshadow;-Wdouble-promotion")

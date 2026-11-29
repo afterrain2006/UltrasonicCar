@@ -1,6 +1,6 @@
 /*
  * 读取八路数字红外和 ADC2 的 TURN_CTL，解释黑线形状。此处不算电机命令。
- * app 采样，tracking/debug 读取。观察 raw、black、state 和 turn_mv。
+ * app 触发采样，循迹读取结果。用 SWD 观察 raw、black、state 和 turn_mv。
  */
 #include "infrared.h"
 #include "main.h"
@@ -20,7 +20,7 @@ IrReading Infrared_Decode(uint8_t raw, const CarConfig *config)
     static const int weights[] = {-7,-5,-3,-1,1,3,5,7};
     IrReading result = {.raw = raw, .state = IR_FAULT};
     uint8_t seen = 0;
-    int sum = 0;
+    int weight_sum = 0;
     unsigned count = 0, regions = 0;
     bool previous_black = false;
     for (unsigned i = 0; i < 8; ++i) {
@@ -30,12 +30,15 @@ IrReading Infrared_Decode(uint8_t raw, const CarConfig *config)
         }
         unsigned mask = 1u << physical;
         seen |= (uint8_t)mask;
-        bool black = ((raw ^ config->ir_high_is_black) & mask) == 0;
+        bool black = (raw & mask) == (config->ir_high_is_black & mask);
         if (black) {
             result.black |= (uint8_t)(1u << i);
             ++count;
-            sum += weights[i];
-            regions += !previous_black;
+            weight_sum += weights[i];
+            if (!previous_black) {
+                /* 相邻黑点属于同一区域。只有从白到黑才计入一个新区域。 */
+                ++regions;
+            }
         }
         previous_black = black;
     }
@@ -47,7 +50,7 @@ IrReading Infrared_Decode(uint8_t raw, const CarConfig *config)
         result.state = IR_MULTIPLE;
     } else {
         result.state = IR_NORMAL;
-        result.error = (float)sum / (float)count;
+        result.error = (float)weight_sum / (float)count;
     }
     return result;
 }
@@ -62,16 +65,17 @@ void Infrared_Init(const CarConfig *config)
 void Infrared_Update(uint32_t now_ms)
 {
     if (conversion_started && __HAL_ADC_GET_FLAG(&hadc2, ADC_FLAG_EOC)) {
-        uint32_t raw = HAL_ADC_GetValue(&hadc2);
-        reading.turn_mv = (uint16_t)((raw * CAR_ADC_REFERENCE_MV + 2047u) / 4095u);
+        /* 12 位 ADC 的满量程码值为 4095，按参考电压换算毫伏并取最接近的整数。 */
+        uint32_t adc_counts = HAL_ADC_GetValue(&hadc2);
+        reading.turn_mv = (uint16_t)((adc_counts * CAR_ADC_REFERENCE_MV + 2047u) / 4095u);
         reading.turn_valid = true;
         conversion_started = false;
-    } else if (conversion_started && Car_Due(now_ms, adc_start_ms, 2u)) {
+    } else if (conversion_started && now_ms - adc_start_ms >= 2u) {
         (void)HAL_ADC_Stop(&hadc2);
         conversion_started = false;
         reading.turn_valid = false;
     }
-    if (!Car_Due(now_ms, last_sample_ms, IR_PERIOD_MS)) {
+    if (now_ms - last_sample_ms < IR_PERIOD_MS) {
         return;
     }
     last_sample_ms = now_ms;
@@ -97,10 +101,4 @@ void Infrared_Update(uint32_t now_ms)
 const IrReading *Infrared_Read(void)
 {
     return &reading;
-}
-
-const char *Infrared_StateName(IrState state)
-{
-    static const char *const names[] = {"NORMAL","LOST","ALL_BLACK","MULTIPLE","FAULT"};
-    return (unsigned)state < sizeof names / sizeof names[0] ? names[state] : "FAULT";
 }

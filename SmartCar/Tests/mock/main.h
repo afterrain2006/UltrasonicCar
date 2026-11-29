@@ -35,9 +35,6 @@ extern TIM_TypeDef mock_timer1, mock_timer2;
 #define TIM1 (&mock_timer1)
 #define TIM2 (&mock_timer2)
 typedef struct { uint32_t value; bool ready; } ADC_HandleTypeDef;
-typedef struct { int *Instance; } UART_HandleTypeDef;
-extern int mock_usart2;
-#define USART2 (&mock_usart2)
 
 extern uint32_t mock_tick;
 extern unsigned mock_triggers, mock_pwm_starts;
@@ -50,18 +47,12 @@ HAL_StatusTypeDef HAL_TIM_IC_Start_IT(TIM_HandleTypeDef *timer, uint32_t channel
 uint32_t HAL_TIM_ReadCapturedValue(TIM_HandleTypeDef *timer, uint32_t channel);
 uint32_t Mock_TimerCounter(TIM_HandleTypeDef *timer);
 void Mock_EchoPulse(uint32_t width_us);
-void Mock_UartInput(const char *line);
-const char *Mock_UartOutput(void);
 void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *timer);
 void HAL_TIM_OC_DelayElapsedCallback(TIM_HandleTypeDef *timer);
 HAL_StatusTypeDef HAL_ADCEx_Calibration_Start(ADC_HandleTypeDef *adc, uint32_t mode);
 HAL_StatusTypeDef HAL_ADC_Start(ADC_HandleTypeDef *adc);
 HAL_StatusTypeDef HAL_ADC_Stop(ADC_HandleTypeDef *adc);
 uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *adc);
-HAL_StatusTypeDef HAL_UART_Receive_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t count);
-HAL_StatusTypeDef HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *data, uint16_t count);
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart);
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart);
 
 #define __HAL_TIM_SET_COMPARE(h,c,v) ((h)->Instance->CCR[(c)/4] = (v))
 #define __HAL_TIM_GET_AUTORELOAD(h) ((h)->Instance->ARR)

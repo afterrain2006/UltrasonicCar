@@ -1,6 +1,7 @@
 /* 可重复的逻辑和运动仿真。mock 不提供电气、延迟、真实反射或实车命中证据。 */
 #include "app.h"
-#include "debug.h"
+#include "motor.h"
+#include "tracking.h"
 #include "main.h"
 #include "tim.h"
 #include <assert.h>
@@ -69,6 +70,40 @@ static void TestEncoder(void)
     assert(fabsf(pose.x_mm-50) < 0.001f);
     Motor_Integrate(&pose,-39,39,78);
     assert(fabsf(pose.heading_rad-1) < 0.001f && fabsf(pose.y_mm) < 0.001f);
+}
+
+static void TestMotorPwm(void)
+{
+    /* 前进、反转和零请求验证四路实际 CCR 值，并让放行计时跨过 tick 回绕。 */
+    mock_tick = UINT32_MAX - 1u;
+    assert(Motor_Init(&defaults));
+    Motor_Set(25,-50);
+    Motor_Enable();
+    Motor_Update();
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(htim1.Instance->CCR[i] == 8500);
+    }
+    mock_tick = 0;
+    Motor_Update();
+    assert(htim1.Instance->CCR[0] == 2125 && htim1.Instance->CCR[1] == 0);
+    assert(htim1.Instance->CCR[2] == 0 && htim1.Instance->CCR[3] == 4250);
+
+    Motor_Set(-50,25);
+    Motor_Update();
+    assert(htim1.Instance->CCR[0] == 0 && htim1.Instance->CCR[1] == 4250);
+    assert(htim1.Instance->CCR[2] == 2125 && htim1.Instance->CCR[3] == 0);
+
+    Motor_Brake();
+    assert(Motor_Read()->run_request);
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(htim1.Instance->CCR[i] == 8500);
+    }
+    mock_tick = BRAKE_PWM_SETTLE_MS;
+    Motor_Update();
+    assert(!Motor_Read()->run_request && !Motor_IsStopped());
+    mock_tick = ENCODER_SETTLED_MS;
+    Motor_Update();
+    assert(Motor_IsStopped());
 }
 
 static void TestRange(void)
@@ -177,59 +212,10 @@ static void TestParking(void)
     GPIOB->levels &= ~PROBE_KEY_Pin;
     StepApp(1880,2200,false);
     assert(App_Status()->state == CAR_PROBING && !App_Status()->optical_on);
-    App_Stop();
+    GPIOB->levels &= ~RUN_EN_Pin;
     StepApp(1900,2200,false);
-    assert(App_Status()->state == CAR_FAULT && !Motor_Read()->run_request);
-}
-
-static void TestDebug(void)
-{
-    StartApp();
-    assert(App_DebugEnter());
-    assert(!App_DebugArm(true) && !App_DebugMotor(10,10));
-    GPIOB->levels |= RUN_EN_Pin;
-    StepApp(460,2200,false);
-    assert(App_DebugArm(true));
-    assert(!App_DebugMotor(21,20) && !App_DebugServo(20));
-    assert(App_DebugMotor(20,20));
-    StepApp(500,2200,true);
-    assert(Motor_Read()->run_request);
-    assert(!App_SetMode(ANALOG_DIRECT));
-    StepApp(1080,2200,true);
-    assert(!Motor_Read()->run_request);
-    StepApp(1300,2200,false);
-    assert(App_DebugArm(false) && App_SetMode(ANALOG_DIRECT));
-    assert(App_Status()->mode == ANALOG_DIRECT);
-    assert(!App_SetParameter("kp",-1) && !App_SetParameter("kd",NAN));
-    assert(!App_SetParameter("stop_distance",149) && App_SetParameter("kp",5));
-    assert(App_Config()->kp == 5);
-    assert(App_DebugServo(30));
-    assert(!App_DebugArm(true));
-    assert(App_DebugScan());
-    StepApp(1750,2200,false);
-    assert(App_Target()->scan_only && App_Target()->sample_number > 0u);
-    assert(!Motor_Read()->run_request && !App_Status()->optical_on && !App_DebugArm(true));
-    App_Stop();
-    assert(App_Status()->state == CAR_FAULT && !App_DebugMotor(1,1));
-}
-
-static void TestSerial(void)
-{
-    StartApp();
-    Debug_Init();
-    Mock_UartInput("help\r\nset kp 3.25\n");
-    Debug_Update();
-    assert(strstr(Mock_UartOutput(),"SmartCar G431") != NULL && App_Config()->kp == 3.25f);
-    Mock_UartInput("set kp nan\nmotor 3 3 nope\nstatus\n");
-    Debug_Update();
-    assert(strstr(Mock_UartOutput(),"ERR syntax") != NULL && strstr(Mock_UartOutput(),"state=IDLE") != NULL);
-    Mock_UartInput("set kp -2\nmode analog\ntarget status\n");
-    Debug_Update();
-    assert(App_Config()->kp == 3.25f && App_Status()->mode == ANALOG_DIRECT);
-    assert(strstr(Mock_UartOutput(),"emitted=0") != NULL);
-    Mock_UartInput("\003");
-    Debug_Update();
-    assert(App_Status()->state == CAR_FAULT && strstr(Mock_UartOutput(),"stop_latched") != NULL);
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
+    assert(!Motor_Read()->run_request && !App_Status()->optical_on);
 }
 
 /* 独立模拟器通过四条边求第一处交点，不借用待测拟合器。 */
@@ -289,24 +275,24 @@ static void TestTargetGeometry(void)
         assert(fabsf(hypotf(start.x_mm-center.x_mm,start.y_mm-center.y_mm)-TARGET_STANDOFF_MM) < 0.01f);
         TargetRoute route;
         assert(!Target_SegmentClear(actual,start,destination,margin));
-        assert(Target_FindRoute(actual,start,destination,margin,&route) && route.count >= 3);
+        assert(Target_FindRoute(actual,start,destination,margin,NULL,&route) && route.count >= 3);
         for (unsigned i = 0; i < route.count; ++i) {
             assert(Target_SegmentClear(actual,start,route.waypoint[i],margin));
             start = route.waypoint[i];
         }
     }
     TargetRoute route;
-    assert(!Target_FindRoute(actual,actual.center,(Point){0,0},margin,&route));
+    assert(!Target_FindRoute(actual,actual.center,(Point){0,0},margin,NULL,&route));
 }
 
 static void TestTargetFailures(void)
 {
     Target target;
-    Target_Start(&target,UINT32_MAX-200,true);
-    TargetInput input = {.now_ms=PROBE_TIMEOUT_MS-201,.stopped=true};
+    Target_Start(&target,UINT32_MAX-200);
+    TargetInput input = {.now_ms=PROBE_TIMEOUT_MS-201,.stopped=true,.motion_allowed=true};
     (void)Target_Update(&target,input);
     assert(target.phase == TARGET_FAILED && target.failure == TARGET_TIMEOUT);
-    Target_Start(&target,0,true);
+    Target_Start(&target,0);
     target.phase = TARGET_IDENTIFY;
     Target_FitBegin(&target);
     input.now_ms = 10;
@@ -316,24 +302,24 @@ static void TestTargetFailures(void)
     target.phase = TARGET_IDENTIFY;
     (void)Target_Update(&target,input);
     assert(target.phase == TARGET_FAILED && target.failure == TARGET_WEAK_SCAN);
-    Target_Start(&target,0,false);
+    Target_Start(&target,0);
     target.phase=TARGET_FIRE;
     input.motion_allowed=true;
     input.stopped=false;
     assert(!Target_Update(&target,input).mark && target.failure == TARGET_INTERLOCK);
-    Target_Start(&target,0,false);
+    Target_Start(&target,0);
     target.phase=TARGET_FIRE;
     input.stopped=true;
     input.motion_allowed=false;
     assert(!Target_Update(&target,input).mark && target.failure == TARGET_INTERLOCK);
     input.motion_allowed=true;
-    Target_Start(&target,0,false);
+    Target_Start(&target,0);
     target.phase=TARGET_MOVE;
     target.model=(TargetModel){.center={0,0},.yaw_rad=0};
     target.route.waypoint[0]=(Point){300,0};
     assert(!Target_Update(&target,input).move && target.failure == TARGET_BLOCKED);
 
-    Target_Start(&target,0,false);
+    Target_Start(&target,0);
     target.phase=TARGET_MOVE;
     target.model=(TargetModel){.center={300,600},.yaw_rad=0};
     target.face=3;
@@ -350,14 +336,14 @@ static void TestTargetMission(void)
 {
     TargetModel actual = {.center={280,6},.yaw_rad=1.54f};
     Target target;
-    Target_Start(&target,0,false);
+    Target_Start(&target,0);
     TargetInput input = {.stopped=true,.motion_allowed=true};
     TargetOutput output = {.servo_deg=SCAN_MIN_DEG};
     unsigned emitted_ticks[4] = {0};
     uint32_t last_motion_ms = 0;
     for (uint32_t now = TARGET_PERIOD_MS; now < PROBE_TIMEOUT_MS; now += TARGET_PERIOD_MS) {
         input.now_ms = now;
-        input.stopped = Car_Due(now,last_motion_ms,ENCODER_SETTLED_MS);
+        input.stopped = now - last_motion_ms >= ENCODER_SETTLED_MS;
         if (now % RANGE_PERIOD_MS == 0u) {
             uint32_t seq = input.range.sequence+1;
             float distance = SyntheticRange(input.pose,output.servo_deg,actual);
@@ -380,8 +366,8 @@ static void TestTargetMission(void)
                                       (Point){input.pose.x_mm,input.pose.y_mm},128.0f));
         }
         if (target.phase == TARGET_DONE || target.phase == TARGET_FAILED) {
-            printf("mission t=%lu phase=%s reason=%s emitted=%u\n",(unsigned long)now,
-                   Target_PhaseName(target.phase),Target_FailureName(target.failure),target.emitted_mask);
+            printf("mission t=%lu phase=%d reason=%d emitted=%u\n",(unsigned long)now,
+                   target.phase,target.failure,target.emitted_mask);
             break;
         }
     }
@@ -405,7 +391,7 @@ static void TestOpticalInterlock(void)
 
     const CarPose start = Motor_Read()->pose;
     TargetModel model = {.center={start.x_mm+280,start.y_mm+6},.yaw_rad=1.54f};
-    const float counts_per_mm = App_Config()->counts_per_revolution/(CAR_PI*CAR_WHEEL_DIAMETER_MM);
+    const float counts_per_mm = CAR_DEFAULT_COUNTS_PER_REV/(CAR_PI*CAR_WHEEL_DIAMETER_MM);
     float left_counts = (float)htim3.Instance->CNT;
     float right_counts = (float)htim4.Instance->CNT;
     while (mock_tick < 40000u && App_Status()->state == CAR_PROBING && !App_Status()->optical_on) {
@@ -460,7 +446,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"startup",TestStartup},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
-        {"ranging",TestRange},{"parking",TestParking},{"debug",TestDebug},{"serial",TestSerial},
+        {"motor_pwm",TestMotorPwm},{"ranging",TestRange},{"parking",TestParking},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},
         {"target_mission",TestTargetMission},{"optical_interlock",TestOpticalInterlock},{"signal_timing",TestSignals}
     };

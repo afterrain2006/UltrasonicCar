@@ -1,64 +1,113 @@
 /*
  * 处理舵机扫描、矩形拟合、绕行和四面标记流程。上层负责执行器及安全联锁。
- * app 每 10 ms 调用，debug 透传模型与原始样本。观察拟合内点、路线、面位图与失败原因。
+ * app 每 10 ms 调用。用 SWD 观察命中的观测点、拟合内点、路径、已完成面和失败原因。
  */
 #include "target.h"
 #include <math.h>
 #include <float.h>
 #include <stddef.h>
 
-static Point Add(Point a, Point b) { return (Point){a.x_mm + b.x_mm, a.y_mm + b.y_mm}; }
-static Point Sub(Point a, Point b) { return (Point){a.x_mm - b.x_mm, a.y_mm - b.y_mm}; }
-static Point Scale(Point p, float scale) { return (Point){p.x_mm * scale, p.y_mm * scale}; }
-static float Dot(Point a, Point b) { return a.x_mm * b.x_mm + a.y_mm * b.y_mm; }
-static float Norm(Point p) { return hypotf(p.x_mm, p.y_mm); }
-static float Radians(float degrees) { return degrees * (CAR_PI / 180.0f); }
-static float AngleError(float target, float current) { return remainderf(target - current, 2 * CAR_PI); }
-static Point Direction(float yaw) { return (Point){cosf(yaw), sinf(yaw)}; }
-static Point Left(Point p) { return (Point){-p.y_mm, p.x_mm}; }
-static Point At(CarPose pose) { return (Point){pose.x_mm, pose.y_mm}; }
-static Point Local(Point p, Point x_axis) { return (Point){Dot(p, x_axis), Dot(p, Left(x_axis))}; }
-static Point World(Point p, Point x_axis) { return Add(Scale(x_axis,p.x_mm), Scale(Left(x_axis),p.y_mm)); }
+static Point AddPoints(Point a, Point b)
+{
+    return (Point){a.x_mm + b.x_mm, a.y_mm + b.y_mm};
+}
 
-static Point Normal(unsigned face)
+static Point SubtractPoints(Point a, Point b)
+{
+    return (Point){a.x_mm - b.x_mm, a.y_mm - b.y_mm};
+}
+
+static Point ScaleVector(Point p, float scale)
+{
+    return (Point){p.x_mm * scale, p.y_mm * scale};
+}
+
+static float DotProduct(Point a, Point b)
+{
+    return a.x_mm * b.x_mm + a.y_mm * b.y_mm;
+}
+
+static float VectorLengthMm(Point p)
+{
+    return hypotf(p.x_mm, p.y_mm);
+}
+
+static float DegreesToRadians(float degrees)
+{
+    return degrees * (CAR_PI / 180.0f);
+}
+
+static float HeadingErrorRad(float target, float current)
+{
+    return remainderf(target - current, 2 * CAR_PI);
+}
+
+static Point UnitVectorAtAngle(float yaw)
+{
+    return (Point){cosf(yaw), sinf(yaw)};
+}
+
+static Point RotateLeft90(Point p)
+{
+    return (Point){-p.y_mm, p.x_mm};
+}
+
+static Point ToTargetAxes(Point p, Point x_axis)
+{
+    return (Point){DotProduct(p, x_axis), DotProduct(p, RotateLeft90(x_axis))};
+}
+
+static Point FromTargetAxes(Point p, Point x_axis)
+{
+    return AddPoints(ScaleVector(x_axis,p.x_mm), ScaleVector(RotateLeft90(x_axis),p.y_mm));
+}
+
+
+static Point FaceNormal(unsigned face)
 {
     static const Point normals[4] = {{1,0},{0,1},{-1,0},{0,-1}};
     return normals[face % 4u];
 }
 
-static float FaceDepth(unsigned face)
+static float FaceHalfDepthMm(unsigned face)
 {
     return (face % 2u == 0u ? TARGET_LENGTH_MM : TARGET_WIDTH_MM) * 0.5f;
 }
 
 Point Target_FaceCenter(TargetModel model, unsigned face)
 {
-    return Add(model.center, Scale(World(Normal(face),Direction(model.yaw_rad)),FaceDepth(face)));
+    return AddPoints(model.center, ScaleVector(FromTargetAxes(FaceNormal(face),UnitVectorAtAngle(model.yaw_rad)),FaceHalfDepthMm(face)));
 }
 
 Point Target_StopPoint(TargetModel model, unsigned face)
 {
-    return Add(model.center, Scale(World(Normal(face),Direction(model.yaw_rad)),
-                                   FaceDepth(face) + TARGET_STANDOFF_MM));
+    return AddPoints(model.center, ScaleVector(FromTargetAxes(FaceNormal(face),UnitVectorAtAngle(model.yaw_rad)),
+                                   FaceHalfDepthMm(face) + TARGET_STANDOFF_MM));
 }
 
 /* 回波沿当前舵机角投影。传感器安装点跟随车体朝向，舵机角为正时朝左。 */
 TargetObservation Target_Observe(CarPose pose, int16_t angle_deg, float distance_mm)
 {
-    Point origin = Add(At(pose), Scale(Direction(pose.heading_rad), CAR_SENSOR_FORWARD_MM));
-    Point ray = Direction(pose.heading_rad + Radians((float)angle_deg));
-    return (TargetObservation){origin, ray, Add(origin, Scale(ray,distance_mm)), distance_mm};
+    /* 探头原点 = 车体位置 + 安装偏移。求回波点时沿车体航向与舵机角之和投影。 */
+    Point car_position = {pose.x_mm, pose.y_mm};
+    Point sensor_offset = ScaleVector(UnitVectorAtAngle(pose.heading_rad), CAR_SENSOR_FORWARD_MM);
+    Point origin = AddPoints(car_position, sensor_offset);
+    float bearing_rad = pose.heading_rad + DegreesToRadians((float)angle_deg);
+    Point ray = UnitVectorAtAngle(bearing_rad);
+    Point hit = AddPoints(origin, ScaleVector(ray,distance_mm));
+    return (TargetObservation){origin, ray, hit, distance_mm};
 }
 
+/* 单轴落在矩形范围内的参数区间。两轴区间的交集就是穿过矩形的部分。 */
 static bool Slab(float start, float delta, float half, float *enter, float *leave)
 {
     if (fabsf(delta) < 0.00001f) {
         return fabsf(start) <= half;
     }
-    float a = (-half - start) / delta;
-    float b = (half - start) / delta;
-    *enter = fmaxf(*enter, fminf(a,b));
-    *leave = fminf(*leave, fmaxf(a,b));
+    float first_crossing = (-half - start) / delta;
+    float second_crossing = (half - start) / delta;
+    *enter = fmaxf(*enter, fminf(first_crossing, second_crossing));
+    *leave = fminf(*leave, fmaxf(first_crossing, second_crossing));
     return *enter <= *leave;
 }
 
@@ -71,35 +120,35 @@ static bool Intersects(Point origin, Point ray, float hx, float hy, float *enter
 
 static bool ModelRange(TargetModel model, TargetObservation sample, float *range_mm)
 {
-    Point axis = Direction(model.yaw_rad);
-    Point origin = Local(Sub(sample.origin, model.center), axis);
-    Point direction = Local(sample.direction, axis);
+    Point axis = UnitVectorAtAngle(model.yaw_rad);
+    Point origin = ToTargetAxes(SubtractPoints(sample.origin, model.center), axis);
+    Point direction = ToTargetAxes(sample.direction, axis);
     *range_mm = 0;
     return Intersects(origin, direction, TARGET_LENGTH_MM * 0.5f, TARGET_WIDTH_MM * 0.5f,
                       range_mm, TARGET_MAX_SCAN_MM + TARGET_INLIER_MM);
 }
 
-static void Score(TargetModel *model, const TargetObservation *points, unsigned count,
+static void ScoreCandidate(TargetModel *model, const TargetObservation *points, unsigned count,
                   unsigned minimum_inliers, float minimum_span)
 {
-    Point axis = Direction(model->yaw_rad);
+    Point axis = UnitVectorAtAngle(model->yaw_rad);
     Point low = {FLT_MAX, FLT_MAX}, high = {-FLT_MAX, -FLT_MAX};
     float sum = 0;
     unsigned good = 0;
     for (unsigned i = 0; i < count; ++i) {
-        Point origin = Local(Sub(points[i].origin, model->center), axis);
-        Point ray = Local(points[i].direction, axis);
-        float expected = 0;
+        Point origin = ToTargetAxes(SubtractPoints(points[i].origin, model->center), axis);
+        Point ray = ToTargetAxes(points[i].direction, axis);
+        float expected_range_mm = 0;
         /* 给射束留出边缘余量。估计依据是可见的近面以及回波距离。 */
         if (!Intersects(origin, ray, TARGET_LENGTH_MM * 0.5f + 6,
-                        TARGET_WIDTH_MM * 0.5f + 6, &expected, TARGET_MAX_SCAN_MM)) {
+                        TARGET_WIDTH_MM * 0.5f + 6, &expected_range_mm, TARGET_MAX_SCAN_MM)) {
             continue;
         }
-        float error = fabsf(expected + 5.0f - points[i].distance_mm);
+        float error = fabsf(expected_range_mm + 5.0f - points[i].distance_mm);
         if (error > TARGET_INLIER_MM) {
             continue;
         }
-        Point hit = Local(points[i].hit, axis);
+        Point hit = ToTargetAxes(points[i].hit, axis);
         low.x_mm = fminf(low.x_mm, hit.x_mm);
         high.x_mm = fmaxf(high.x_mm, hit.x_mm);
         low.y_mm = fminf(low.y_mm, hit.y_mm);
@@ -115,29 +164,34 @@ static void Score(TargetModel *model, const TargetObservation *points, unsigned 
     }
 }
 
-static TargetModel Candidate(const Target *target, unsigned anchor, unsigned face, float yaw)
+static TargetModel BuildCandidate(const Target *target, unsigned anchor, unsigned face, float yaw_rad)
 {
-    Point axis = Direction(yaw);
-    Point normal = Normal(face), tangent = Left(normal);
-    Point point = Local(target->observations[anchor].hit, axis);
-    Point origin = Local(target->observations[anchor].origin, axis);
-    TargetModel model = {.yaw_rad=yaw};
-    if (Dot(Sub(origin,point),normal) <= 0) {
+    Point axis = UnitVectorAtAngle(yaw_rad);
+    Point normal = FaceNormal(face), tangent = RotateLeft90(normal);
+    Point point = ToTargetAxes(target->observations[anchor].hit, axis);
+    Point origin = ToTargetAxes(target->observations[anchor].origin, axis);
+    TargetModel model = {.yaw_rad=yaw_rad};
+    if (DotProduct(SubtractPoints(origin,point),normal) <= 0) {
         return model;
     }
-    float plane = Dot(point,normal);
-    float left = Dot(point,tangent), right = left;
+    /* 沿法线的投影决定近面位置，沿切线的观测范围决定面的横向中心。 */
+    float face_offset_mm = DotProduct(point,normal);
+    float tangent_min_mm = DotProduct(point,tangent);
+    float tangent_max_mm = tangent_min_mm;
     for (unsigned i = 0; i < target->count; ++i) {
-        Point other = Local(target->observations[i].hit,axis);
-        if (fabsf(Dot(other,normal)-plane) <= TARGET_INLIER_MM * 0.5f &&
-            fabsf(Dot(Sub(other,point),tangent)) <= 2 * FaceDepth(face+1u) + TARGET_INLIER_MM) {
-            left = fminf(left, Dot(other,tangent));
-            right = fmaxf(right, Dot(other,tangent));
+        Point other = ToTargetAxes(target->observations[i].hit,axis);
+        if (fabsf(DotProduct(other,normal)-face_offset_mm) <= TARGET_INLIER_MM * 0.5f &&
+            fabsf(DotProduct(SubtractPoints(other,point),tangent)) <= 2 * FaceHalfDepthMm(face+1u) + TARGET_INLIER_MM) {
+            tangent_min_mm = fminf(tangent_min_mm, DotProduct(other,tangent));
+            tangent_max_mm = fmaxf(tangent_max_mm, DotProduct(other,tangent));
         }
     }
-    Point center = Add(Scale(normal,plane-FaceDepth(face)), Scale(tangent,(left+right)*0.5f));
-    model.center = World(center,axis);
-    Score(&model,target->observations,target->count,TARGET_MIN_INLIERS,TARGET_MIN_SPAN_MM);
+    /* 从近面向内退半个边长，就得到目标中心在法线方向上的位置。 */
+    float center_normal_mm = face_offset_mm - FaceHalfDepthMm(face);
+    float center_tangent_mm = (tangent_min_mm + tangent_max_mm) * 0.5f;
+    Point center = AddPoints(ScaleVector(normal,center_normal_mm), ScaleVector(tangent,center_tangent_mm));
+    model.center = FromTargetAxes(center,axis);
+    ScoreCandidate(&model,target->observations,target->count,TARGET_MIN_INLIERS,TARGET_MIN_SPAN_MM);
     return model;
 }
 
@@ -148,29 +202,38 @@ void Target_FitBegin(Target *target)
     target->best = (TargetModel){.error_mm = FLT_MAX};
 }
 
-/* 每次仅检查有限候选，保证拟合期间主循环仍然处理停车和串口。 */
+/* 每次仅检查有限候选，拟合分多轮完成，主循环可以持续检查停车和故障。 */
 bool Target_FitStep(Target *target, unsigned budget)
 {
     enum { YAW_STEP_DEG = 5, ANGLES = 180 / YAW_STEP_DEG, FACES = 4, LOCAL_CASES = 125 };
-    unsigned total = target->refine ? LOCAL_CASES : target->count * ANGLES * FACES;
-    if (target->count < (target->refine ? TARGET_MIN_ALIGN_RETURNS : TARGET_MIN_INLIERS)) {
+    unsigned candidate_count = target->count * ANGLES * FACES;
+    unsigned minimum_returns = TARGET_MIN_INLIERS;
+    if (target->refine) {
+        candidate_count = LOCAL_CASES;
+        minimum_returns = TARGET_MIN_ALIGN_RETURNS;
+    }
+    if (target->count < minimum_returns) {
         return true;
     }
-    for (; budget != 0u && target->fit_candidate < total; --budget, ++target->fit_candidate) {
+    for (; budget != 0u && target->fit_candidate < candidate_count; --budget, ++target->fit_candidate) {
         unsigned index = target->fit_candidate;
         TargetModel candidate;
         if (target->refine) {
+            /* 125 = 5×5×5。沿 x、y 各取 5 个平移，再取 5 个偏航角。 */
+            int x_step = (int)(index % 5u) - 2;
+            int y_step = (int)((index / 5u) % 5u) - 2;
+            int yaw_step = (int)(index / 25u) - 2;
             candidate = target->model;
-            candidate.center.x_mm += 10.0f * (float)((int)(index % 5u) - 2);
-            candidate.center.y_mm += 10.0f * (float)((int)((index / 5u) % 5u) - 2);
-            candidate.yaw_rad += Radians(3.0f * (float)((int)(index / 25u) - 2));
-            Score(&candidate,target->observations,target->count,TARGET_MIN_ALIGN_RETURNS,24);
-            candidate.error_mm += 0.09f * Norm(Sub(candidate.center, target->model.center));
+            candidate.center.x_mm += 10.0f * (float)x_step;
+            candidate.center.y_mm += 10.0f * (float)y_step;
+            candidate.yaw_rad += DegreesToRadians(3.0f * (float)yaw_step);
+            ScoreCandidate(&candidate,target->observations,target->count,TARGET_MIN_ALIGN_RETURNS,24);
+            candidate.error_mm += 0.09f * VectorLengthMm(SubtractPoints(candidate.center, target->model.center));
         } else {
             unsigned anchor = index / (ANGLES * FACES);
             unsigned face = index % FACES;
-            float yaw = Radians((float)(((index / FACES) % ANGLES) * YAW_STEP_DEG));
-            candidate = Candidate(target, anchor, face, yaw);
+            float yaw = DegreesToRadians((float)(((index / FACES) % ANGLES) * YAW_STEP_DEG));
+            candidate = BuildCandidate(target, anchor, face, yaw);
         }
         if (candidate.inliers != 0u && (candidate.inliers > target->best.inliers ||
             (candidate.inliers == target->best.inliers && candidate.error_mm < target->best.error_mm))) {
@@ -178,15 +241,15 @@ bool Target_FitStep(Target *target, unsigned budget)
             target->fit_valid = true;
         }
     }
-    return target->fit_candidate >= total;
+    return target->fit_candidate >= candidate_count;
 }
 
 /* 将车体最大转动半径和净空加入矩形。线段碰到边界也视为需要重新规划。 */
 bool Target_SegmentClear(TargetModel model, Point start, Point end, float margin_mm)
 {
-    Point x_axis = Direction(model.yaw_rad);
-    Point origin = Local(Sub(start,model.center),x_axis);
-    Point delta = Local(Sub(end,start),x_axis);
+    Point x_axis = UnitVectorAtAngle(model.yaw_rad);
+    Point origin = ToTargetAxes(SubtractPoints(start,model.center),x_axis);
+    Point delta = ToTargetAxes(SubtractPoints(end,start),x_axis);
     float enter = 0;
     return !Intersects(origin,delta,TARGET_LENGTH_MM*0.5f+margin_mm,
                        TARGET_WIDTH_MM*0.5f+margin_mm,&enter,1);
@@ -201,45 +264,49 @@ static bool RouteLegClear(TargetModel model, Point start, Point end, float margi
     if (blockage == NULL) {
         return true;
     }
-    Point leg = Sub(end,start);
-    float squared_length = Dot(leg,leg);
-    float along = squared_length > 0
-        ? Car_Clamp(Dot(Sub(*blockage,start),leg)/squared_length,0,1) : 0;
-    Point nearest = Add(start,Scale(leg,along));
-    return Norm(Sub(nearest,*blockage)) > margin_mm + TARGET_BLOCKAGE_ALLOWANCE_MM;
+    Point leg = SubtractPoints(end,start);
+    float squared_length = DotProduct(leg,leg);
+    /* 把阻挡点投影到路段上。t 限在 [0,1]，最近点才会落在线段上。 */
+    float along = 0;
+    if (squared_length > 0) {
+        along = Car_Clamp(DotProduct(SubtractPoints(*blockage,start),leg)/squared_length,0,1);
+    }
+    Point nearest = AddPoints(start,ScaleVector(leg,along));
+    return VectorLengthMm(SubtractPoints(nearest,*blockage)) > margin_mm + TARGET_BLOCKAGE_ALLOWANCE_MM;
 }
 
-static bool FindRoute(TargetModel model, Point start, Point goal, float margin_mm,
+bool Target_FindRoute(TargetModel model, Point start, Point goal, float margin_mm,
                       const Point *blockage, TargetRoute *route)
 {
     enum { NODE_START=0, NODE_GOAL=1, RECT_NODES=6, MAX_NODES=10 };
     unsigned node_count = blockage == NULL ? RECT_NODES : MAX_NODES;
     Point nodes[MAX_NODES] = {start, goal};
-    float distance[MAX_NODES] = {0};
+    float distance_mm[MAX_NODES] = {0};
     int parent[MAX_NODES];
     bool closed[MAX_NODES] = {false};
     for (unsigned i = 0; i < node_count; ++i) {
         if (i != NODE_START) {
-            distance[i] = FLT_MAX;
+            distance_mm[i] = FLT_MAX;
         }
         parent[i] = -1;
     }
-    Point axis = Direction(model.yaw_rad);
+    Point axis = UnitVectorAtAngle(model.yaw_rad);
     float half_x = TARGET_LENGTH_MM * 0.5f + margin_mm + TARGET_CORNER_BUFFER_MM;
     float half_y = TARGET_WIDTH_MM * 0.5f + margin_mm + TARGET_CORNER_BUFFER_MM;
     for (unsigned i = 0; i < 4; ++i) {
         Point corner = {(i & 1u) != 0u ? half_x : -half_x, (i & 2u) != 0u ? half_y : -half_y};
-        nodes[2u+i] = Add(model.center,World(corner,axis));
+        nodes[2u+i] = AddPoints(model.center,FromTargetAxes(corner,axis));
         if (blockage != NULL) {
             float extent = margin_mm + TARGET_BLOCKAGE_ALLOWANCE_MM + TARGET_CORNER_BUFFER_MM;
             Point offset = {(i & 1u) != 0u ? extent : -extent, (i & 2u) != 0u ? extent : -extent};
-            nodes[RECT_NODES+i] = Add(*blockage,World(offset,axis));
+            nodes[RECT_NODES+i] = AddPoints(*blockage,FromTargetAxes(offset,axis));
         }
     }
+    /* 节点只有起终点与膨胀边界的少量角点。每轮确定一个累计路程最短的节点。 */
     for (unsigned iteration = 0; iteration < node_count; ++iteration) {
         int current = -1;
         for (unsigned i = 0; i < node_count; ++i) {
-            if (!closed[i] && distance[i] < FLT_MAX && (current < 0 || distance[i] < distance[current])) {
+            if (!closed[i] && distance_mm[i] < FLT_MAX && (current < 0 || distance_mm[i] < distance_mm[current])) {
                 current = (int)i;
             }
         }
@@ -249,9 +316,9 @@ static bool FindRoute(TargetModel model, Point start, Point goal, float margin_m
         closed[current] = true;
         for (unsigned i = 1; i < node_count; ++i) {
             if (!closed[i] && RouteLegClear(model,nodes[current],nodes[i],margin_mm,blockage)) {
-                float via = distance[current] + Norm(Sub(nodes[i],nodes[current]));
-                if (via < distance[i]) {
-                    distance[i] = via;
+                float via = distance_mm[current] + VectorLengthMm(SubtractPoints(nodes[i],nodes[current]));
+                if (via < distance_mm[i]) {
+                    distance_mm[i] = via;
                     parent[i] = current;
                 }
             }
@@ -272,17 +339,12 @@ static bool FindRoute(TargetModel model, Point start, Point goal, float margin_m
     return true;
 }
 
-bool Target_FindRoute(TargetModel model, Point start, Point goal, float margin_mm, TargetRoute *route)
-{
-    return FindRoute(model,start,goal,margin_mm,NULL,route);
-}
-
-static float Margin(void)
+static float BodyClearanceMm(void)
 {
     return hypotf(CAR_BODY_HALF_LENGTH_MM,CAR_BODY_HALF_WIDTH_MM) + TARGET_CLEARANCE_MM;
 }
 
-static void BeginSweep(Target *target, uint32_t now, bool refine, bool fine)
+static void BeginSweep(Target *target, uint32_t now_ms, bool refine, bool fine)
 {
     target->count = target->samples = target->valid_samples = 0;
     target->refine = refine;
@@ -290,13 +352,13 @@ static void BeginSweep(Target *target, uint32_t now, bool refine, bool fine)
     target->servo_deg = refine ? -32 : SCAN_MIN_DEG;
     target->scan_end_deg = refine ? 32 : SCAN_MAX_DEG;
     target->scan_step_deg = fine ? SCAN_FINE_STEP_DEG : SCAN_COARSE_STEP_DEG;
-    target->servo_since_ms = now;
+    target->servo_since_ms = now_ms;
     target->phase = TARGET_SCAN;
 }
 
-void Target_Start(Target *target, uint32_t now_ms, bool scan_only)
+void Target_Start(Target *target, uint32_t now_ms)
 {
-    *target = (Target){.started_ms=now_ms, .scan_only=scan_only};
+    *target = (Target){.started_ms=now_ms};
     BeginSweep(target, now_ms, false, false);
 }
 
@@ -337,9 +399,7 @@ static void Sweep(Target *target, TargetInput input)
     if (!input.stopped || !TimelyFrame(target,input)) {
         return;
     }
-    target->sample = input.range;
     target->last_sequence = input.range.sequence;
-    ++target->sample_number;
     if (input.range.state == RANGE_VALID && input.range.distance_mm >= TARGET_MIN_SCAN_MM &&
         input.range.distance_mm <= TARGET_MAX_SCAN_MM) {
         target->samples_mm[target->valid_samples++] = input.range.distance_mm;
@@ -348,8 +408,8 @@ static void Sweep(Target *target, TargetInput input)
         return;
     }
     if (target->valid_samples >= 2u && target->count < SCAN_CAPACITY) {
-        float distance = (float)Median(target->samples_mm,target->valid_samples);
-        target->observations[target->count++] = Target_Observe(input.pose,target->servo_deg,distance);
+        float distance_mm = (float)Median(target->samples_mm,target->valid_samples);
+        target->observations[target->count++] = Target_Observe(input.pose,target->servo_deg,distance_mm);
     }
     target->samples = target->valid_samples = 0;
     if (target->servo_deg < target->scan_end_deg) {
@@ -379,11 +439,6 @@ static void Identify(Target *target, TargetInput input)
     }
     target->scan_failures = 0;
     target->model = target->best;
-    target->model_valid = true;
-    if (target->scan_only) {
-        target->phase = TARGET_DONE;
-        return;
-    }
     if (target->refine) {
         target->orient_done = false;
         target->verifying = true;
@@ -391,11 +446,11 @@ static void Identify(Target *target, TargetInput input)
         target->phase_ms = input.now_ms;
         return;
     }
-    float shortest = FLT_MAX;
+    float shortest_mm = FLT_MAX;
     for (unsigned face = 0; face < 4; ++face) {
-        float distance = Norm(Sub(Target_StopPoint(target->model,face),At(input.pose)));
-        if (distance < shortest) {
-            shortest = distance;
+        float distance_mm = VectorLengthMm(SubtractPoints(Target_StopPoint(target->model,face),(Point){input.pose.x_mm, input.pose.y_mm}));
+        if (distance_mm < shortest_mm) {
+            shortest_mm = distance_mm;
             target->face = face;
         }
     }
@@ -409,34 +464,34 @@ static bool ForwardFrame(Target *target, TargetInput input)
            (input.range.state == RANGE_VALID || input.range.state == RANGE_NO_ECHO);
 }
 
-static void Turn(TargetOutput *output, float error)
+static void RequestTurn(TargetOutput *output, float heading_error_rad)
 {
-    float duty = Car_Clamp(fabsf(error)*22.0f, 9.0f, CAR_TARGET_TURN_DUTY);
-    duty = copysignf(duty,error);
-    output->duty = (WheelDuty){-duty,duty};
+    float turn_percent = Car_Clamp(fabsf(heading_error_rad)*22.0f, 9.0f, CAR_TARGET_TURN_DUTY);
+    turn_percent = copysignf(turn_percent,heading_error_rad);
+    output->duty = (WheelDuty){-turn_percent,turn_percent};
     output->move = true;
 }
 
-static void StartMotionPhase(Target *target, uint32_t now)
+static void ResetMovementTimers(Target *target, uint32_t now_ms)
 {
     target->orient_done = false;
-    target->phase_ms = target->motion_ms = now;
+    target->phase_ms = target->motion_ms = now_ms;
     target->last_remaining_mm = FLT_MAX;
 }
 
-static void Move(Target *target, TargetInput input, TargetOutput *output)
+static void UpdateMovement(Target *target, TargetInput input, TargetOutput *output)
 {
-    Point here = At(input.pose), goal = target->route.waypoint[target->route_index];
-    Point delta = Sub(goal,here);
-    float remaining = Norm(delta);
+    Point here = (Point){input.pose.x_mm, input.pose.y_mm}, goal = target->route.waypoint[target->route_index];
+    Point delta = SubtractPoints(goal,here);
+    float remaining_mm = VectorLengthMm(delta);
     const Point *blockage = target->blockage_seen ? &target->blocked_position : NULL;
-    if (!RouteLegClear(target->model,here,goal,Margin(),blockage)) {
+    if (!RouteLegClear(target->model,here,goal,BodyClearanceMm(),blockage)) {
         Fail(target,TARGET_BLOCKED);
         return;
     }
-    if (remaining <= TARGET_POSITION_TOL_MM) {
+    if (remaining_mm <= TARGET_POSITION_TOL_MM) {
         if (input.stopped) {
-            StartMotionPhase(target,input.now_ms);
+            ResetMovementTimers(target,input.now_ms);
             if (++target->route_index >= target->route.count) {
                 target->phase = TARGET_ALIGN;
                 target->verifying = false;
@@ -444,23 +499,23 @@ static void Move(Target *target, TargetInput input, TargetOutput *output)
         }
         return;
     }
-    if (Car_Due(input.now_ms,target->phase_ms,TARGET_MOVE_TIMEOUT_MS)) {
+    if (input.now_ms - target->phase_ms >= TARGET_MOVE_TIMEOUT_MS) {
         Fail(target,TARGET_MOTION_ERROR);
         return;
     }
     if (!ForwardFrame(target,input)) {
         return;
     }
-    float error = AngleError(atan2f(delta.y_mm,delta.x_mm),input.pose.heading_rad);
-    if (fabsf(error) > CAR_MOVE_HEADING_LIMIT_RAD) {
-        Turn(output,error);
+    float heading_error_rad = HeadingErrorRad(atan2f(delta.y_mm,delta.x_mm),input.pose.heading_rad);
+    if (fabsf(heading_error_rad) > CAR_MOVE_HEADING_LIMIT_RAD) {
+        RequestTurn(output,heading_error_rad);
         return;
     }
     if (input.range.state == RANGE_VALID && input.range.distance_mm <= TARGET_MOVE_STOP_MM) {
         /* 先停车。只有把新观测的阻挡点纳入净空检查后才重走。 */
         Point hit = Target_Observe(input.pose,0,input.range.distance_mm).hit;
         if (target->replans++ >= TARGET_MAX_REPLANS ||
-            (target->blockage_seen && Norm(Sub(hit,target->blocked_position)) > TARGET_INLIER_MM)) {
+            (target->blockage_seen && VectorLengthMm(SubtractPoints(hit,target->blocked_position)) > TARGET_INLIER_MM)) {
             Fail(target,TARGET_BLOCKED);
         } else {
             target->blocked_position = hit;
@@ -469,41 +524,42 @@ static void Move(Target *target, TargetInput input, TargetOutput *output)
         }
         return;
     }
-    if (remaining < target->last_remaining_mm - 2.0f) {
-        target->last_remaining_mm = remaining;
+    if (remaining_mm < target->last_remaining_mm - 2.0f) {
+        target->last_remaining_mm = remaining_mm;
         target->motion_ms = input.now_ms;
     }
-    if (Car_Due(input.now_ms,target->motion_ms,1100u)) {
+    if (input.now_ms - target->motion_ms >= 1100u) {
         Fail(target,TARGET_MOTION_ERROR);
         return;
     }
-    float base = Car_Clamp(remaining*0.35f,10.0f,CAR_TARGET_DRIVE_DUTY);
-    float steer = Car_Clamp(-error*22.0f,-6.0f,6.0f);
-    output->duty = (WheelDuty){base+steer,base-steer};
+    float base_percent = Car_Clamp(remaining_mm*0.35f,10.0f,CAR_TARGET_DRIVE_DUTY);
+    float steering_percent = Car_Clamp(-heading_error_rad*22.0f,-6.0f,6.0f);
+    output->duty = (WheelDuty){base_percent+steering_percent,base_percent-steering_percent};
     output->move = true;
 }
 
-static float MarkHeading(const Target *target, TargetInput input)
+static float MarkHeadingRad(const Target *target, TargetInput input)
 {
-    Point delta = Sub(Target_FaceCenter(target->model,target->face), At(input.pose));
-    float radius = Norm(delta);
-    float lateral = asinf(Car_Clamp(CAR_LASER_LEFT_MM/fmaxf(radius,1.0f),-0.8f,0.8f));
-    return atan2f(delta.y_mm,delta.x_mm) - Radians(input.optical_offset_deg) - lateral;
+    Point delta = SubtractPoints(Target_FaceCenter(target->model,target->face), (Point){input.pose.x_mm, input.pose.y_mm});
+    float range_to_face_mm = VectorLengthMm(delta);
+    /* 横向安装偏移与目标距离构成直角三角形，再叠加光轴固定偏角。 */
+    float lateral_angle_rad = asinf(Car_Clamp(CAR_LASER_LEFT_MM/fmaxf(range_to_face_mm,1.0f),-0.8f,0.8f));
+    return atan2f(delta.y_mm,delta.x_mm) - DegreesToRadians(input.optical_offset_deg) - lateral_angle_rad;
 }
 
-static void Align(Target *target, TargetInput input, TargetOutput *output)
+static void UpdateAlignment(Target *target, TargetInput input, TargetOutput *output)
 {
-    if (!Target_SegmentClear(target->model,At(input.pose),At(input.pose),Margin())) {
+    if (!Target_SegmentClear(target->model,(Point){input.pose.x_mm, input.pose.y_mm},(Point){input.pose.x_mm, input.pose.y_mm},BodyClearanceMm())) {
         Fail(target,TARGET_BLOCKED);
         return;
     }
-    if (Car_Due(input.now_ms,target->phase_ms,TARGET_MOVE_TIMEOUT_MS)) {
+    if (input.now_ms - target->phase_ms >= TARGET_MOVE_TIMEOUT_MS) {
         Fail(target,TARGET_MOTION_ERROR);
         return;
     }
-    float error = AngleError(MarkHeading(target,input),input.pose.heading_rad);
-    if (fabsf(error) > CAR_HEADING_TOL_RAD) {
-        Turn(output,error);
+    float heading_error_rad = HeadingErrorRad(MarkHeadingRad(target,input),input.pose.heading_rad);
+    if (fabsf(heading_error_rad) > CAR_HEADING_TOL_RAD) {
+        RequestTurn(output,heading_error_rad);
         target->orient_done = false;
         return;
     }
@@ -522,14 +578,14 @@ static void Align(Target *target, TargetInput input, TargetOutput *output)
     if (!ForwardFrame(target,input)) {
         return;
     }
-    float expected;
-    Point normal = World(Normal(target->face),Direction(target->model.yaw_rad));
-    Point from_face = Sub(At(input.pose),Target_FaceCenter(target->model,target->face));
-    bool facing_selected_side = Dot(from_face,normal) > TARGET_STANDOFF_MM * 0.65f &&
-        fabsf(Dot(from_face,Left(normal))) < FaceDepth(target->face+1u);
+    float expected_range_mm;
+    Point normal = FromTargetAxes(FaceNormal(target->face),UnitVectorAtAngle(target->model.yaw_rad));
+    Point from_face = SubtractPoints((Point){input.pose.x_mm, input.pose.y_mm},Target_FaceCenter(target->model,target->face));
+    bool facing_selected_side = DotProduct(from_face,normal) > TARGET_STANDOFF_MM * 0.65f &&
+        fabsf(DotProduct(from_face,RotateLeft90(normal))) < FaceHalfDepthMm(target->face+1u);
     TargetObservation forward = Target_Observe(input.pose,0,input.range.distance_mm);
-    if (!facing_selected_side || input.range.state != RANGE_VALID || !ModelRange(target->model,forward,&expected) ||
-        fabsf(expected-(float)input.range.distance_mm) > TARGET_INLIER_MM * 1.5f) {
+    if (!facing_selected_side || input.range.state != RANGE_VALID || !ModelRange(target->model,forward,&expected_range_mm) ||
+        fabsf(expected_range_mm-(float)input.range.distance_mm) > TARGET_INLIER_MM * 1.5f) {
         if (target->scan_failures++ >= SCAN_MAX_RETRIES) {
             Fail(target,TARGET_WEAK_SCAN);
         } else {
@@ -541,7 +597,7 @@ static void Align(Target *target, TargetInput input, TargetOutput *output)
     target->phase = TARGET_FIRE;
 }
 
-static void Mark(Target *target, TargetInput input, TargetOutput *output)
+static void UpdateMarking(Target *target, TargetInput input, TargetOutput *output)
 {
     uint8_t face = (uint8_t)(1u << target->face);
     if (!input.stopped || (target->emitted_mask & face) != 0u) {
@@ -552,7 +608,7 @@ static void Mark(Target *target, TargetInput input, TargetOutput *output)
         target->mark_ms = input.now_ms;
         target->mark_started = true;
     }
-    if (!Car_Due(input.now_ms,target->mark_ms,MARK_DURATION_MS)) {
+    if (input.now_ms - target->mark_ms < MARK_DURATION_MS) {
         output->mark = true;
         return;
     }
@@ -567,11 +623,11 @@ TargetOutput Target_Update(Target *target, TargetInput input)
     if (target->phase == TARGET_DONE || target->phase == TARGET_FAILED) {
         return output;
     }
-    if (Car_Due(input.now_ms,target->started_ms,PROBE_TIMEOUT_MS)) {
+    if (input.now_ms - target->started_ms >= PROBE_TIMEOUT_MS) {
         Fail(target,TARGET_TIMEOUT);
         return output;
     }
-    if (!target->scan_only && !input.motion_allowed) {
+    if (!input.motion_allowed) {
         Fail(target,TARGET_INTERLOCK);
         return output;
     }
@@ -585,26 +641,26 @@ TargetOutput Target_Update(Target *target, TargetInput input)
     case TARGET_PLAN:
         if (input.stopped) {
             const Point *blockage = target->blockage_seen ? &target->blocked_position : NULL;
-            if (!FindRoute(target->model,At(input.pose),Target_StopPoint(target->model,target->face),
-                           Margin(),blockage,&target->route)) {
+            if (!Target_FindRoute(target->model,(Point){input.pose.x_mm, input.pose.y_mm},Target_StopPoint(target->model,target->face),
+                           BodyClearanceMm(),blockage,&target->route)) {
                 Fail(target,TARGET_BLOCKED);
             } else {
                 target->route_index = 0;
                 target->servo_deg = 0;
                 target->servo_since_ms = input.now_ms;
-                StartMotionPhase(target,input.now_ms);
+                ResetMovementTimers(target,input.now_ms);
                 target->phase = TARGET_MOVE;
             }
         }
         break;
     case TARGET_MOVE:
-        Move(target,input,&output);
+        UpdateMovement(target,input,&output);
         break;
     case TARGET_ALIGN:
-        Align(target,input,&output);
+        UpdateAlignment(target,input,&output);
         break;
     case TARGET_FIRE:
-        Mark(target,input,&output);
+        UpdateMarking(target,input,&output);
         break;
     case TARGET_NEXT:
         if (target->emitted_mask == 0x0fu) {
@@ -621,16 +677,4 @@ TargetOutput Target_Update(Target *target, TargetInput input)
     }
     output.servo_deg = target->servo_deg;
     return output;
-}
-
-const char *Target_PhaseName(TargetPhase phase)
-{
-    static const char *const names[] = {"SCAN","IDENTIFY","PLAN","MOVE","ALIGN","FIRE","NEXT","DONE","FAILED"};
-    return (unsigned)phase < sizeof names / sizeof names[0] ? names[phase] : "FAILED";
-}
-
-const char *Target_FailureName(TargetFailure failure)
-{
-    static const char *const names[] = {"NONE","TIMEOUT","WEAK_SCAN","BLOCKED","MOTION_ERROR","INTERLOCK"};
-    return (unsigned)failure < sizeof names / sizeof names[0] ? names[failure] : "INTERLOCK";
 }

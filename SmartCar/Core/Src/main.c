@@ -20,13 +20,11 @@
 #include "main.h"
 #include "adc.h"
 #include "tim.h"
-#include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app.h"
-#include "debug.h"
 
 /* USER CODE END Includes */
 
@@ -97,10 +95,8 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM4_Init();
   MX_TIM15_Init();
-  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   App_Init();
-  Debug_Init();
 
   /* USER CODE END 2 */
 
@@ -112,7 +108,6 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     App_Update();
-    Debug_Update();
   }
   /* USER CODE END 3 */
 }

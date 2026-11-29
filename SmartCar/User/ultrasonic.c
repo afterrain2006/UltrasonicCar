@@ -1,6 +1,6 @@
 /*
  * 触发 HC-SR04、接收 TIM2 捕获边沿、维护帧状态。不在这里判断能否行驶。
- * app 每次循环调用，target/debug 消费独立帧。观察 pulse_us、sequence 和坏帧计数。
+ * app 每次循环推进，目标探测按帧取样。用 SWD 观察 pulse_us、sequence 和坏帧计数。
  */
 #include "ultrasonic.h"
 #include "main.h"
@@ -11,7 +11,7 @@ typedef enum { CAP_IDLE, CAP_WAIT_RISE, CAP_WAIT_FALL, CAP_DONE, CAP_BAD } Captu
 static volatile CapturePhase capture;
 static volatile uint32_t rise_capture_us, fall_capture_us;
 static RangeReading latest = {.state = RANGE_WAITING};
-static uint32_t last_trigger_ms, active_trigger_ms, trigger_counter_us;
+static uint32_t last_trigger_ms, trigger_counter_us;
 static int16_t active_angle_deg;
 static unsigned bad_frames, clean_frames;
 static bool active, ready, sensor_fault;
@@ -53,6 +53,7 @@ RangeReading Ultrasonic_Decode(uint32_t rise_us, uint32_t fall_us)
     RangeReading reading = {.pulse_us=width_us, .state=RANGE_BAD_PULSE};
     if (width_us >= RANGE_MIN_ECHO_US && width_us <= RANGE_MAX_VALID_ECHO_US) {
         reading.state = RANGE_VALID;
+        /* 343 m/s = 0.343 mm/us，回波走往返距离，因此再除以 2。 */
         reading.distance_mm = (uint16_t)((width_us * 343u + 1000u) / 2000u);
     } else if (width_us >= RANGE_NO_ECHO_MIN_US && width_us <= RANGE_NO_ECHO_MAX_US) {
         reading.state = RANGE_NO_ECHO;
@@ -60,7 +61,7 @@ RangeReading Ultrasonic_Decode(uint32_t rise_us, uint32_t fall_us)
     return reading;
 }
 
-static void Publish(RangeReading result, uint32_t now)
+static void Publish(RangeReading result, uint32_t now_ms)
 {
     if (result.state == RANGE_VALID || result.state == RANGE_NO_ECHO) {
         bad_frames = 0;
@@ -83,20 +84,20 @@ static void Publish(RangeReading result, uint32_t now)
         result.state = RANGE_FAULT;
         result.distance_mm = 0;
     }
-    result.trigger_ms = active_trigger_ms;
-    result.updated_ms = now;
+    result.trigger_ms = last_trigger_ms;
+    result.updated_ms = now_ms;
     result.sequence = latest.sequence + 1u;
     result.angle_deg = active_angle_deg;
     latest = result;
     active = false;
 }
 
-static void StartFrame(uint32_t now, int16_t angle)
+static void StartFrame(uint32_t now_ms, int16_t angle_deg)
 {
-    active_trigger_ms = last_trigger_ms = now;
-    active_angle_deg = angle;
+    last_trigger_ms = now_ms;
+    active_angle_deg = angle_deg;
     if (HAL_GPIO_ReadPin(MCU_ECHO_GPIO_Port, MCU_ECHO_Pin) == GPIO_PIN_SET) {
-        Publish((RangeReading){.state=RANGE_BAD_PULSE}, now);
+        Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
         return;
     }
     uint32_t irq_mask = __get_PRIMASK();
@@ -116,7 +117,7 @@ static void StartFrame(uint32_t now, int16_t angle)
     active = true;
     if (spins == 0u) {
         capture = CAP_IDLE;
-        Publish((RangeReading){.state=RANGE_FAULT}, now);
+        Publish((RangeReading){.state=RANGE_FAULT}, now_ms);
     }
 }
 
@@ -129,23 +130,28 @@ void Ultrasonic_Update(uint32_t now_ms, int16_t angle_deg)
         uint32_t irq_mask = __get_PRIMASK();
         __disable_irq();
         CapturePhase phase = capture;
-        uint32_t rise = rise_capture_us, fall = fall_capture_us;
-        bool expired = Car_Due(now_ms, active_trigger_ms, RANGE_FRAME_TIMEOUT_MS);
+        /* 快照与状态更新放在同一临界区，避免把两个时刻的捕获值拼成一帧。 */
+        uint32_t rise_us = rise_capture_us;
+        uint32_t fall_us = fall_capture_us;
+        bool expired = now_ms - last_trigger_ms >= RANGE_FRAME_TIMEOUT_MS;
         if (phase == CAP_DONE || phase == CAP_BAD || expired) {
             capture = CAP_IDLE;
         }
         __set_PRIMASK(irq_mask);
         if (phase == CAP_DONE) {
-            uint32_t rise_delay = rise - trigger_counter_us;
-            Publish(rise_delay <= RANGE_FRAME_TIMEOUT_MS * 1000u
-                ? Ultrasonic_Decode(rise, fall) : (RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
+            uint32_t rise_delay_us = rise_us - trigger_counter_us;
+            if (rise_delay_us <= RANGE_FRAME_TIMEOUT_MS * 1000u) {
+                Publish(Ultrasonic_Decode(rise_us, fall_us), now_ms);
+            } else {
+                Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
+            }
         } else if (phase == CAP_BAD) {
             Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
         } else if (expired) {
             Publish((RangeReading){.state=RANGE_TIMEOUT}, now_ms);
         }
     }
-    if (!active && Car_Due(now_ms, last_trigger_ms, RANGE_PERIOD_MS)) {
+    if (!active && now_ms - last_trigger_ms >= RANGE_PERIOD_MS) {
         StartFrame(now_ms, angle_deg);
     }
 }
@@ -153,15 +159,9 @@ void Ultrasonic_Update(uint32_t now_ms, int16_t angle_deg)
 RangeReading Ultrasonic_Read(uint32_t now_ms)
 {
     RangeReading reading = latest;
-    if (reading.sequence != 0u && Car_Due(now_ms, reading.updated_ms, RANGE_STALE_MS)) {
+    if (reading.sequence != 0u && now_ms - reading.updated_ms >= RANGE_STALE_MS) {
         reading.state = RANGE_STALE;
         reading.distance_mm = 0;
     }
     return reading;
-}
-
-const char *Ultrasonic_StateName(RangeState state)
-{
-    static const char *const names[] = {"WAITING","VALID","NO_ECHO","BAD_PULSE","TIMEOUT","FAULT","STALE"};
-    return (unsigned)state < sizeof names / sizeof names[0] ? names[state] : "FAULT";
 }

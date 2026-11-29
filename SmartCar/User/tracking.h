@@ -8,7 +8,6 @@ typedef struct {
     float previous_error, derivative, lost_since_mm;
     bool has_previous, recovering;
 } Tracking;
-void Tracking_Reset(Tracking *tracking);
 TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarConfig *config,
                                IrReading reading, uint32_t now_ms, float travel_mm, WheelDuty *duty);
 #endif
