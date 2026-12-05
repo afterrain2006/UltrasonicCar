@@ -15,7 +15,7 @@ elseif(MSVC)
     target_compile_options(test_smartcar PRIVATE /UNDEBUG /utf-8)
 endif()
 
-foreach(scenario IN ITEMS startup infrared tracking encoder motor_pwm ranging parking
+foreach(scenario IN ITEMS startup infrared tracking encoder motor_pwm ranging parking tracking_without_ultrasonic_stop
         target_geometry target_failures target_mission optical_interlock full_probe signal_timing)
     add_test(NAME ${scenario} COMMAND test_smartcar ${scenario})
 endforeach()

@@ -18,7 +18,7 @@ typedef struct {
     bool run_en_confirmed, optical_on, buzzer_on;
 } CarStatus;
 
-void App_Init(void);
+void App_Init(uint16_t obstacle_stop_distance_mm);
 void App_Update(void);
 void App_EmergencyOutputs(void);
 /* 供测试和诊断读取状态，不向执行器写入指令。 */

@@ -96,7 +96,7 @@ int main(void)
   MX_TIM4_Init();
   MX_TIM15_Init();
   /* USER CODE BEGIN 2 */
-  App_Init();
+  App_Init(RANGE_DEFAULT_STOP_MM);
 
   /* USER CODE END 2 */
 

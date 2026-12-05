@@ -13,7 +13,8 @@ enum {
     RANGE_NO_ECHO_MIN_US = 25000, RANGE_NO_ECHO_MAX_US = 39000, RANGE_FRAME_TIMEOUT_MS = 45,
     RANGE_STALE_MS = 220, RANGE_BAD_FRAMES = 3, RANGE_CLEAN_FRAMES = 2,
     LINE_RECOVERY_MS = 280, LINE_RECOVERY_MM = 45,
-    RANGE_DEFAULT_STOP_MM = 150, READY_TIMING_MS = 300,
+    /* 循迹联调时设为 0，恢复避障及自动停车时设回 150 mm。 */
+    RANGE_DEFAULT_STOP_MM = 0, READY_TIMING_MS = 300,
     AUTO_STOP_BUZZ_MS = 1000, MARK_DURATION_MS = 10000, PROBE_TIMEOUT_MS = 180000,
     BEEP_SHORT_MS = 120, BEEP_LONG_MS = 360, BEEP_GAP_MS = 160, BEEP_GROUP_GAP_MS = 350,
     SERVO_CENTER_US = 1500, SERVO_US_PER_DEG = 10, SERVO_POLARITY = 1,
@@ -75,7 +76,6 @@ typedef struct {
     float counts_per_revolution;
     float analog_duty_per_mv;
     float laser_offset_deg;
-    uint16_t stop_distance_mm;
     uint16_t analog_center_mv;
     uint8_t ir_high_is_black;
     uint8_t ir_order[8];

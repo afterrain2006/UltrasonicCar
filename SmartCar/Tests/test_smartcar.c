@@ -177,7 +177,7 @@ static void StepApp(uint32_t through, uint32_t width_us, bool rolling)
 static void StartApp(void)
 {
     GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
-    App_Init();
+    App_Init(150);
     StepApp(400,2200,false);
     assert(Motor_IsStopped());
 }
@@ -242,6 +242,34 @@ static void TestParking(void)
     StepApp(1900,2200,false);
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert(!Motor_Read()->run_request && !App_Status()->optical_on);
+}
+
+static void TestTrackingWithoutUltrasonicStop(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init(0);
+    StepApp(400,0,false);
+    assert(App_Status()->state == CAR_IDLE && !Motor_Read()->run_request);
+    assert(Ultrasonic_Read(mock_tick).state == RANGE_FAULT);
+
+    /* 测距无回波时也要等到原有的启动上升沿。 */
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(490,0,true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    assert(Motor_Read()->requested.left_percent == CAR_DEFAULT_SPEED_PERCENT);
+
+    StepApp(690,700,true);
+    RangeReading range = Ultrasonic_Read(mock_tick);
+    assert(range.state == RANGE_VALID && range.distance_mm <= 150);
+    assert(App_Status()->state == CAR_TRACKING && !Motor_Read()->braking);
+    assert(Motor_Read()->requested.right_percent == CAR_DEFAULT_SPEED_PERCENT);
+    assert((GPIOB->levels & LASER_EN_Pin) == 0);
+
+    GPIOB->levels &= ~RUN_EN_Pin;
+    App_Update();
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
+    assert(Motor_Read()->braking && !Motor_Read()->run_request);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
 }
 
 /* 独立模拟器通过四条边求第一处交点，不借用待测拟合器。 */
@@ -508,6 +536,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"startup",TestStartup},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
         {"motor_pwm",TestMotorPwm},{"ranging",TestRange},{"parking",TestParking},
+        {"tracking_without_ultrasonic_stop",TestTrackingWithoutUltrasonicStop},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},
         {"target_mission",TestTargetMission},{"optical_interlock",TestOpticalInterlock},{"full_probe",TestFullProbe},{"signal_timing",TestSignals}
     };

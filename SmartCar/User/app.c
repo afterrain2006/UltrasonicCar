@@ -19,7 +19,7 @@ static const CarConfig settings = {
     .kp=CAR_DEFAULT_KP, .kd=CAR_DEFAULT_KD, .speed_percent=CAR_DEFAULT_SPEED_PERCENT,
     .track_mm=CAR_DEFAULT_TRACK_MM, .counts_per_revolution=CAR_DEFAULT_COUNTS_PER_REV,
     .analog_duty_per_mv=CAR_ANALOG_DEFAULT_GAIN, .laser_offset_deg=CAR_DEFAULT_LASER_OFFSET_DEG,
-    .stop_distance_mm=RANGE_DEFAULT_STOP_MM, .analog_center_mv=CAR_ANALOG_DEFAULT_CENTER_MV,
+    .analog_center_mv=CAR_ANALOG_DEFAULT_CENTER_MV,
     .ir_high_is_black=CAR_IR_BLACK_HIGH, .ir_order=CAR_IR_DEFAULT_ORDER
 };
 static CarStatus status = {.state=CAR_IDLE, .reason=CAR_REASON_BOOT};
@@ -29,6 +29,7 @@ static DebouncedInput run_en_input, probe_key_input;
 static WheelDuty tracking_duty;
 static uint32_t boot_ms, last_track_ms, last_target_ms, servo_update_ms, servo_changed_ms;
 static uint32_t stopped_ms;
+static uint16_t tracking_stop_distance_mm;
 static bool run_en_seen_low, stop_confirmed, probe_key_released, servo_ready;
 static volatile bool optical_deadline_elapsed;
 static int16_t servo_requested_deg;
@@ -142,8 +143,9 @@ static void UpdateServo(uint32_t now_ms)
     servo_changed_ms = now_ms;
 }
 
-void App_Init(void)
+void App_Init(uint16_t obstacle_stop_distance_mm)
 {
+    tracking_stop_distance_mm = obstacle_stop_distance_mm;
     boot_ms = status.state_entered_ms = HAL_GetTick();
     servo_changed_ms = boot_ms;
     run_en_input.last_raw_level = ReadRunEnable();
@@ -194,14 +196,20 @@ static void BeginObstacleStop(uint32_t now_ms)
 
 static void UpdateTracking(uint32_t now_ms, RangeReading range)
 {
-    if (IsForwardRange(range) && range.state == RANGE_VALID && range.distance_mm <= settings.stop_distance_mm) {
-        BeginObstacleStop(now_ms);
-        return;
-    }
-    /* 侧向回波不能用于循迹。偶发坏帧降速，失去前向或新鲜读数时停车。 */
-    if (!IsForwardRange(range) || range.state == RANGE_STALE || range.state == RANGE_FAULT) {
-        EnterFault(CAR_REASON_RANGE,now_ms);
-        return;
+    float duty_limit_percent = 100.0f;
+    if (tracking_stop_distance_mm != 0) {
+        if (IsForwardRange(range) && range.state == RANGE_VALID && range.distance_mm <= tracking_stop_distance_mm) {
+            BeginObstacleStop(now_ms);
+            return;
+        }
+        /* 侧向回波不能用于循迹。偶发坏帧降速，失去前向或新鲜读数时停车。 */
+        if (!IsForwardRange(range) || range.state == RANGE_STALE || range.state == RANGE_FAULT) {
+            EnterFault(CAR_REASON_RANGE,now_ms);
+            return;
+        }
+        if (!IsUsableForwardRange(range)) {
+            duty_limit_percent = CAR_LINE_RECOVERY_DUTY;
+        }
     }
     if (now_ms - last_track_ms >= TRACK_PERIOD_MS) {
         last_track_ms = now_ms;
@@ -211,7 +219,6 @@ static void UpdateTracking(uint32_t now_ms, RangeReading range)
             return;
         }
     }
-    float duty_limit_percent = IsUsableForwardRange(range) ? 100.0f : CAR_LINE_RECOVERY_DUTY;
     if (tracking_duty.left_percent == 0 && tracking_duty.right_percent == 0) {
         Motor_Brake();
     } else {
@@ -324,7 +331,8 @@ void App_Update(void)
     switch (status.state) {
     case CAR_IDLE:
         if (run_en_rising_edge && run_en_seen_low) {
-            if (now_ms - boot_ms >= READY_TIMING_MS && IsUsableForwardRange(range) &&
+            bool range_ready = tracking_stop_distance_mm == 0 || IsUsableForwardRange(range);
+            if (now_ms - boot_ms >= READY_TIMING_MS && range_ready &&
                 Infrared_Read()->state == IR_NORMAL) {
                 tracking = (Tracking){0};
                 Motor_TakeControl();
