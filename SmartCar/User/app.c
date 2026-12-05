@@ -31,6 +31,20 @@ static TrackingDriveMode tracking_drive;
 static const SpeedProfile *speed_profile;
 static SpeedControl speed_control;
 static WheelSpeed tracking_speed_target;
+enum { STRAIGHT_TEST_MS = 2000, SPEED_TRACE_PERIOD_MS = 20, SPEED_TRACE_CAPACITY = 128 };
+typedef struct {
+    uint32_t sequence, elapsed_ms;
+    WheelSpeed requested, target, measured, error;
+    WheelDuty pwm, integral;
+    float infrared_error, infrared_derivative;
+    uint8_t encoder_ok, recovering, state, reason;
+} SpeedTraceSample;
+static volatile SpeedTraceSample speed_trace[SPEED_TRACE_CAPACITY];
+static volatile uint32_t speed_trace_count;
+static volatile uint32_t straight_test_request_mm_s = 250;
+static uint32_t straight_test_mm_s, speed_trace_started_ms, speed_trace_sample_ms;
+static bool speed_trace_active;
+
 static MotorCalibration calibration;
 static volatile float calibration_pwm_percent = CAR_CALIBRATION_PWM_PERCENT;
 static uint32_t calibration_sample_ms;
@@ -171,7 +185,8 @@ void App_Init(uint16_t obstacle_stop_distance_mm, TrackingDriveMode drive_mode, 
     bool range_ok = Ultrasonic_Init();
     __HAL_TIM_SET_COMPARE(&htim15,TIM_CHANNEL_1,SERVO_CENTER_US);
     servo_ready = HAL_TIM_PWM_Start(&htim15,TIM_CHANNEL_1) == HAL_OK;
-    bool speed_ready = drive_mode != TRACK_DRIVE_SPEED_PI || SpeedControl_IsConfigured(profile);
+    bool needs_speed_profile = drive_mode == TRACK_DRIVE_SPEED_PI || drive_mode == TRACK_DRIVE_STRAIGHT_TEST;
+    bool speed_ready = !needs_speed_profile || SpeedControl_IsConfigured(profile);
     if (!motor_ok || !range_ok || !servo_ready || !speed_ready) {
         EnterFault(CAR_REASON_INIT,boot_ms);
     }
@@ -270,7 +285,7 @@ static void UpdateTracking(uint32_t now_ms, RangeReading range)
     float duty_limit_percent = 100.0f;
     if (tracking_stop_distance_mm != 0) {
         if (IsForwardRange(range) && range.state == RANGE_VALID && range.distance_mm <= tracking_stop_distance_mm) {
-            if (tracking_drive == TRACK_DRIVE_CALIBRATION) {
+            if (tracking_drive == TRACK_DRIVE_CALIBRATION || tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
                 EnterFault(CAR_REASON_OBSTACLE, now_ms);
             } else {
                 BeginObstacleStop(now_ms);
@@ -290,7 +305,15 @@ static void UpdateTracking(uint32_t now_ms, RangeReading range)
         UpdateMotorCalibration(now_ms, duty_limit_percent);
         return;
     }
-    if (now_ms - last_track_ms >= TRACK_PERIOD_MS) {
+    if (tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
+        if (now_ms - status.state_entered_ms >= STRAIGHT_TEST_MS) {
+            Motor_Brake();
+            EnterState(CAR_FINISHED, CAR_REASON_COMPLETE, now_ms);
+            return;
+        }
+        /* 只替换目标速度。PWM 仍由原来的两路 PI、前馈和限幅计算。 */
+        tracking_speed_target = (WheelSpeed){(float)straight_test_mm_s, (float)straight_test_mm_s};
+    } else if (now_ms - last_track_ms >= TRACK_PERIOD_MS) {
         last_track_ms = now_ms;
         float travel_mm = Motor_Read()->travel_mm;
         IrReading infrared = *Infrared_Read();
@@ -308,7 +331,7 @@ static void UpdateTracking(uint32_t now_ms, RangeReading range)
         }
     }
     WheelDuty duty = tracking_duty;
-    if (tracking_drive == TRACK_DRIVE_SPEED_PI) {
+    if (tracking_drive == TRACK_DRIVE_SPEED_PI || tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
         duty = SpeedControl_Update(&speed_control, speed_profile, tracking_speed_target, Motor_Read(), duty_limit_percent);
     }
     if (duty.left_percent == 0 && duty.right_percent == 0) {
@@ -317,6 +340,35 @@ static void UpdateTracking(uint32_t now_ms, RangeReading range)
         Motor_Set(fminf(duty_limit_percent, duty.left_percent), fminf(duty_limit_percent, duty.right_percent));
         Motor_Enable();
     }
+}
+
+/* SWD 读取 RAM 环形缓冲，不暂停主循环。序号最后发布，读取脚本据此去重。 */
+static void RecordSpeedTrace(uint32_t now_ms)
+{
+    bool running = status.state == CAR_TRACKING;
+    if (!speed_trace_active || (running && now_ms - speed_trace_sample_ms < SPEED_TRACE_PERIOD_MS)) {
+        return;
+    }
+    speed_trace_sample_ms = now_ms;
+    const MotorStatus *motor = Motor_Read();
+    uint32_t count = speed_trace_count;
+    volatile SpeedTraceSample *sample = &speed_trace[count % SPEED_TRACE_CAPACITY];
+    *sample = (SpeedTraceSample){
+        .elapsed_ms = now_ms - speed_trace_started_ms,
+        .requested = tracking_speed_target,
+        .target = {speed_control.left.target_mm_s, speed_control.right.target_mm_s},
+        .measured = {motor->left_mm_s, motor->right_mm_s},
+        .error = {speed_control.left.target_mm_s - speed_control.left.measured_mm_s,
+                  speed_control.right.target_mm_s - speed_control.right.measured_mm_s},
+        .pwm = motor->requested,
+        .integral = {speed_control.left.integral_percent, speed_control.right.integral_percent},
+        .infrared_error = Infrared_Read()->error, .infrared_derivative = tracking.derivative,
+        .encoder_ok = motor->encoder_ok, .recovering = tracking.recovering,
+        .state = (uint8_t)status.state, .reason = (uint8_t)status.reason,
+    };
+    sample->sequence = count + 1;
+    speed_trace_count = count + 1;
+    speed_trace_active = running;
 }
 
 static void UpdateStopping(uint32_t now_ms)
@@ -426,7 +478,7 @@ void App_Update(void)
             bool range_ready = tracking_stop_distance_mm == 0 || IsUsableForwardRange(range);
             IrState infrared = Infrared_Read()->state;
             bool infrared_ready = infrared == IR_NORMAL;
-            if (tracking_drive == TRACK_DRIVE_CALIBRATION) {
+            if (tracking_drive == TRACK_DRIVE_CALIBRATION || tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
                 infrared_ready = CalibrationInfraredReady(infrared);
             }
             if (now_ms - boot_ms >= READY_TIMING_MS && range_ready && infrared_ready) {
@@ -440,8 +492,22 @@ void App_Update(void)
                     calibration = (MotorCalibration){.active = true, .pwm_percent = pwm_percent};
                     calibration_sample_ms = Motor_Read()->speed_sample_ms;
                 }
+                if (tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
+                    straight_test_mm_s = straight_test_request_mm_s;
+                    if (straight_test_mm_s != 250 && straight_test_mm_s != 400 &&
+                        straight_test_mm_s != 550 && straight_test_mm_s != 650) {
+                        EnterFault(CAR_REASON_INIT, now_ms);
+                        break;
+                    }
+                }
                 tracking = (Tracking){0};
                 speed_control = (SpeedControl){.last_sample_ms = Motor_Read()->speed_sample_ms};
+                if (tracking_drive == TRACK_DRIVE_SPEED_PI || tracking_drive == TRACK_DRIVE_STRAIGHT_TEST) {
+                    speed_trace_count = 0;
+                    speed_trace_started_ms = now_ms;
+                    speed_trace_sample_ms = now_ms - SPEED_TRACE_PERIOD_MS;
+                    speed_trace_active = true;
+                }
                 Motor_TakeControl();
                 EnterState(CAR_TRACKING,CAR_REASON_START,now_ms);
                 UpdateTracking(now_ms,range);
@@ -470,7 +536,8 @@ void App_Update(void)
         UpdateProbing(now_ms,range);
         break;
     case CAR_FINISHED:
-        Indicate(false, tracking_drive != TRACK_DRIVE_CALIBRATION && App_BeepPattern(now_ms-status.state_entered_ms));
+        Indicate(false, tracking_drive != TRACK_DRIVE_CALIBRATION && tracking_drive != TRACK_DRIVE_STRAIGHT_TEST &&
+                        App_BeepPattern(now_ms-status.state_entered_ms));
         break;
     case CAR_FAULT:
         Motor_Brake();
@@ -478,6 +545,7 @@ void App_Update(void)
     }
     /* 6. 采集编码器，按本轮请求统一更新 PWM。 */
     Motor_Update();
+    RecordSpeedTrace(now_ms);
 }
 
 const CarStatus *App_Status(void)

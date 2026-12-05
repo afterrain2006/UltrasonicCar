@@ -413,6 +413,26 @@ static void TestTrackingRejectsAllBlack(void)
     assert(!Motor_Read()->run_request && !App_Calibration()->active);
 }
 
+static void TestStraightSpeedApplication(void)
+{
+    GPIOA->levels |= L1_Pin | R1_Pin;
+    GPIOB->levels |= PROBE_KEY_Pin | L2_Pin | L3_Pin | L4_Pin | R4_Pin | R3_Pin | R2_Pin;
+    App_Init(150, TRACK_DRIVE_STRAIGHT_TEST, &default_speed_profile);
+    StepApp(400,2200,false);
+    assert(App_Status()->state == CAR_IDLE && !Motor_Read()->run_request);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(490,2200,true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    assert(Motor_Read()->requested.left_percent > 0 && Motor_Read()->requested.right_percent > 0);
+    uint32_t stop_ms = App_Status()->state_entered_ms + 2000u;
+    StepApp(stop_ms - 1,2200,true);
+    assert(App_Status()->state == CAR_TRACKING);
+    StepApp(stop_ms,2200,true);
+    assert(App_Status()->state == CAR_FINISHED && App_Status()->reason == CAR_REASON_COMPLETE);
+    assert(Motor_Read()->braking && Motor_Read()->run_request && !App_Status()->optical_on);
+    assert(Motor_Read()->requested.left_percent == 0 && Motor_Read()->requested.right_percent == 0);
+}
+
 static void TestDefaultSpeedApplication(void)
 {
     GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
@@ -758,6 +778,7 @@ int main(int argc, char **argv)
         {"encoder_progress_timeout",TestEncoderProgressTimeout},
         {"speed_tracking",TestSpeedTracking},{"speed_control",TestSpeedControl},{"speed_application",TestSpeedApplication},
         {"tracking_rejects_all_black",TestTrackingRejectsAllBlack},
+        {"straight_speed_application",TestStraightSpeedApplication},
         {"default_speed_application",TestDefaultSpeedApplication},
         {"calibration",TestCalibration},{"calibration_abort",TestCalibrationAbort},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},

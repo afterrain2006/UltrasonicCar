@@ -16,7 +16,8 @@ elseif(MSVC)
 endif()
 
 foreach(scenario IN ITEMS startup infrared tracking encoder motor_pwm ranging parking tracking_without_ultrasonic_stop encoder_progress_timeout
-        speed_tracking speed_control speed_application tracking_rejects_all_black default_speed_application calibration calibration_abort
+        speed_tracking speed_control speed_application tracking_rejects_all_black straight_speed_application
+        default_speed_application calibration calibration_abort
         target_geometry target_failures target_mission optical_interlock full_probe signal_timing)
     add_test(NAME ${scenario} COMMAND test_smartcar ${scenario})
 endforeach()
