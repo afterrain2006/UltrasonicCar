@@ -96,7 +96,7 @@ int main(void)
   MX_TIM4_Init();
   MX_TIM15_Init();
   /* USER CODE BEGIN 2 */
-  App_Init(RANGE_DEFAULT_STOP_MM);
+  App_Init(RANGE_DEFAULT_STOP_MM, CAR_TRACKING_DRIVE_MODE, &default_speed_profile);
 
   /* USER CODE END 2 */
 

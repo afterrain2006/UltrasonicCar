@@ -53,6 +53,7 @@ bool Motor_Init(const CarConfig *config)
     left_previous = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
     right_previous = (uint16_t)__HAL_TIM_GET_COUNTER(&htim4);
     last_sample_ms = last_motion_ms = HAL_GetTick();
+    status.speed_sample_ms = last_sample_ms;
     status.encoder_ok = true;
     return true;
 }
@@ -172,6 +173,7 @@ static void SampleEncoder(uint32_t now_ms, bool driving)
         status.right_counts += right_delta_counts;
         status.left_mm_s = left_mm * 1000.0f / (float)elapsed_ms;
         status.right_mm_s = right_mm * 1000.0f / (float)elapsed_ms;
+        status.speed_sample_ms = now_ms;
         status.travel_mm += (fabsf(left_mm) + fabsf(right_mm)) * 0.5f;
         Motor_Integrate(&status.pose, left_mm, right_mm, settings->track_mm);
     }

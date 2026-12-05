@@ -1,6 +1,7 @@
 #ifndef SMARTCAR_APP_H
 #define SMARTCAR_APP_H
 #include "target.h"
+#include "speed_control.h"
 
 typedef enum { CAR_IDLE, CAR_TRACKING, CAR_STOPPING, CAR_WAIT_PROBE, CAR_PROBING,
                CAR_FINISHED, CAR_FAULT } CarState;
@@ -18,11 +19,25 @@ typedef struct {
     bool run_en_confirmed, optical_on, buzzer_on;
 } CarStatus;
 
-void App_Init(uint16_t obstacle_stop_distance_mm);
+typedef struct {
+    uint32_t elapsed_ms;
+    WheelSpeed speed;
+} CalibrationSample;
+
+typedef struct {
+    float pwm_percent;
+    WheelSpeed mean, min, max;
+    uint32_t samples, trace_count;
+    bool active, complete;
+    CalibrationSample trace[CALIBRATION_TRACE_CAPACITY];
+} MotorCalibration;
+
+void App_Init(uint16_t obstacle_stop_distance_mm, TrackingDriveMode drive_mode, const SpeedProfile *profile);
 void App_Update(void);
 void App_EmergencyOutputs(void);
 /* 供测试和诊断读取状态，不向执行器写入指令。 */
 const CarStatus *App_Status(void);
 const Target *App_Target(void);
+const MotorCalibration *App_Calibration(void);
 bool App_BeepPattern(uint32_t elapsed_ms);
 #endif

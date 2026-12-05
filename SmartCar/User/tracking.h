@@ -8,6 +8,15 @@ typedef struct {
     float previous_error, derivative, lost_since_mm;
     bool has_previous, recovering;
 } Tracking;
+typedef struct {
+    float cruise_mm_s, max_mm_s, kp, kd, steer_max_mm_s;
+    float curve_error_gain, curve_rate_gain;
+    float recovery_mm_s, recovery_steer_gain, recovery_steer_ratio;
+} TrackingSpeedConfig;
+
+/* 原占空比开环，供调试对照和模拟备用模式使用。 */
 TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarConfig *config,
                                IrReading reading, uint32_t now_ms, float travel_mm, WheelDuty *duty);
+TrackingResult Tracking_UpdateSpeed(Tracking *tracking, const TrackingSpeedConfig *config,
+                                    IrReading reading, uint32_t now_ms, float travel_mm, WheelSpeed *target);
 #endif

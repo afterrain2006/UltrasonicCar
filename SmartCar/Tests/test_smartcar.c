@@ -15,6 +15,14 @@ static const CarConfig defaults = {
     .ir_order={0,1,2,3,4,5,6,7}
 };
 
+/* 仅用于 mock 的数值，实车参数留待标定。 */
+static const SpeedProfile test_speed = {
+    .line = { .cruise_mm_s=120, .max_mm_s=300, .kp=35, .kd=0, .steer_max_mm_s=220,
+              .curve_error_gain=4, .recovery_mm_s=60, .recovery_steer_gain=3, .recovery_steer_ratio=0.5f },
+    .left = {20, 0.10f, 0.10f, 0.20f}, .right = {25, 0.15f, 0.10f, 0.20f},
+    .accel_mm_s2=2000, .pwm_max_percent=70, .integral_max_percent=5,
+};
+
 static void TestInfrared(void)
 {
     assert(Infrared_Decode(0,&defaults).state == IR_LOST);
@@ -72,6 +80,74 @@ static void TestEncoder(void)
     assert(fabsf(pose.heading_rad-1) < 0.001f && fabsf(pose.y_mm) < 0.001f);
 }
 
+static void TestSpeedTracking(void)
+{
+    const IrReading center = Infrared_Decode(0x18,&defaults);
+    const IrReading right = Infrared_Decode(0x80,&defaults);
+    const IrReading lost = Infrared_Decode(0,&defaults);
+    Tracking tracking = {0};
+    WheelSpeed target;
+    assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,center,10,0,&target) == TRACK_OK);
+    assert(target.left_mm_s == 120 && target.right_mm_s == 120);
+    assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,right,12,0,&target) == TRACK_OK);
+    assert(target.left_mm_s == 300 && target.right_mm_s == 0);
+    assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,lost,14,1,&target) == TRACK_RECOVERING);
+    assert(target.left_mm_s == 81 && target.right_mm_s == 39);
+    assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,lost,16,1+LINE_RECOVERY_MM,&target) == TRACK_STOP);
+    assert(target.left_mm_s == 0 && target.right_mm_s == 0);
+    assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,center,18,1+LINE_RECOVERY_MM,&target) == TRACK_OK);
+    assert(tracking.derivative == 0);
+}
+
+static void TestSpeedControl(void)
+{
+    SpeedProfile unconfigured = test_speed;
+    unconfigured.left.ff_slope = 0;
+    assert(!SpeedControl_IsConfigured(&unconfigured));
+    assert(SpeedControl_IsConfigured(&test_speed));
+    SpeedControl control = {.last_sample_ms=UINT32_MAX-2u};
+    MotorStatus motor = {.speed_sample_ms=2};
+    WheelSpeed target = {100,100};
+    WheelDuty duty = SpeedControl_Update(&control,&test_speed,target,&motor,100);
+    assert(fabsf(control.left.target_mm_s - 10) < 0.00001f);
+    assert(fabsf(control.right.target_mm_s - 10) < 0.00001f);
+    assert(duty.left_percent < duty.right_percent && control.right.integral_percent > 0);
+    float old_integral = control.left.integral_percent;
+    target.right_mm_s = 0;
+    duty = SpeedControl_Update(&control,&test_speed,target,&motor,100);
+    assert(duty.right_percent == 0 && control.right.integral_percent == 0);
+    assert(control.left.integral_percent == old_integral); /* 同一编码器样本不会二次积分 */
+
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    target.left_mm_s = 4;
+    duty = SpeedControl_Update(&control,&test_speed,target,&motor,100);
+    assert(control.left.target_mm_s == 4);
+    old_integral = control.left.integral_percent;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    duty = SpeedControl_Update(&control,&test_speed,target,&motor,10);
+    assert(duty.left_percent == 10 && control.left.integral_percent == old_integral);
+    motor.left_mm_s = 500;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    duty = SpeedControl_Update(&control,&test_speed,target,&motor,100);
+    assert(duty.left_percent == 0 && control.left.integral_percent == old_integral);
+
+    SpeedProfile filtered = test_speed;
+    filtered.filter_tau_ms = 15;
+    control = (SpeedControl){.last_sample_ms=100};
+    motor.speed_sample_ms = 105;
+    motor.left_mm_s = 0;
+    (void)SpeedControl_Update(&control,&filtered,(WheelSpeed){70,70},&motor,100);
+    motor.left_mm_s = 100;
+    motor.speed_sample_ms = 110;
+    (void)SpeedControl_Update(&control,&filtered,(WheelSpeed){70,70},&motor,100);
+    assert(control.left.measured_mm_s == 25);
+    control.left.integral_percent = 4.999f;
+    motor.left_mm_s = 0;
+    motor.speed_sample_ms = 115;
+    (void)SpeedControl_Update(&control,&filtered,(WheelSpeed){70,70},&motor,100);
+    assert(control.left.integral_percent == filtered.integral_max_percent);
+}
+
 static void TestMotorPwm(void)
 {
     /* 前进、反转和零请求验证四路实际 CCR 值，并让放行计时跨过 tick 回绕。 */
@@ -103,9 +179,10 @@ static void TestMotorPwm(void)
         assert(htim1.Instance->CCR[i] == 8500);
     }
     mock_tick = ENCODER_PERIOD_MS;
-    ++htim3.Instance->CNT;
+    --htim3.Instance->CNT;
     Motor_Update();
     assert(Motor_Read()->run_request && !Motor_IsStopped());
+    assert(Motor_Read()->left_counts == 1 && Motor_Read()->left_mm_s > 0);
     mock_tick = ENCODER_SETTLED_MS;
     Motor_Update();
     assert(Motor_Read()->run_request && !Motor_IsStopped());
@@ -164,8 +241,8 @@ static void StepApp(uint32_t through, uint32_t width_us, bool rolling)
         ++mock_tick;
         unsigned last_trigger = mock_triggers;
         if (rolling && Motor_Read()->run_request && mock_tick%ENCODER_PERIOD_MS == 0u) {
-            htim3.Instance->CNT += 2;
-            htim4.Instance->CNT += 2;
+            htim3.Instance->CNT += 2 * CAR_LEFT_ENCODER_SIGN;
+            htim4.Instance->CNT += 2 * CAR_RIGHT_ENCODER_SIGN;
         }
         App_Update();
         if (mock_triggers != last_trigger && width_us != 0u) {
@@ -177,7 +254,7 @@ static void StepApp(uint32_t through, uint32_t width_us, bool rolling)
 static void StartApp(void)
 {
     GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
-    App_Init(150);
+    App_Init(150, TRACK_DRIVE_OPEN_LOOP, NULL);
     StepApp(400,2200,false);
     assert(Motor_IsStopped());
 }
@@ -247,7 +324,7 @@ static void TestParking(void)
 static void TestTrackingWithoutUltrasonicStop(void)
 {
     GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
-    App_Init(0);
+    App_Init(0, TRACK_DRIVE_OPEN_LOOP, NULL);
     StepApp(400,0,false);
     assert(App_Status()->state == CAR_IDLE && !Motor_Read()->run_request);
     assert(Ultrasonic_Read(mock_tick).state == RANGE_FAULT);
@@ -270,6 +347,146 @@ static void TestTrackingWithoutUltrasonicStop(void)
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert(Motor_Read()->braking && !Motor_Read()->run_request);
     assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
+}
+
+static void TestEncoderProgressTimeout(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init(0, TRACK_DRIVE_OPEN_LOOP, NULL);
+    StepApp(400,0,false);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(400 + BUTTON_DEBOUNCE_MS + 1,0,false);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    uint32_t started_ms = App_Status()->state_entered_ms;
+
+    /* 两轮完全无反馈，确认超时前仍可量 PWM，到限后立即撤销驱动请求。 */
+    StepApp(started_ms + ENCODER_PROGRESS_TIMEOUT_MS - 1,0,false);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    assert(htim1.Instance->CCR[0] > 0 && htim1.Instance->CCR[1] == 0);
+    assert(htim1.Instance->CCR[2] > 0 && htim1.Instance->CCR[3] == 0);
+
+    StepApp(started_ms + ENCODER_PROGRESS_TIMEOUT_MS + MOTOR_CONTROL_SETTLE_MS + ENCODER_PERIOD_MS + 1,0,false);
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_ENCODER);
+    assert(Motor_Read()->braking && !Motor_Read()->run_request);
+    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(htim1.Instance->CCR[i] == htim1.Instance->ARR + 1u);
+    }
+}
+
+static void TestSpeedApplication(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init(150, TRACK_DRIVE_SPEED_PI, &test_speed);
+    StepApp(400,2200,false);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(490,2200,true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    assert(Motor_Read()->requested.left_percent > 0 && Motor_Read()->requested.right_percent > 0);
+
+    GPIOB->levels &= ~(L4_Pin | R4_Pin);
+    R1_GPIO_Port->levels |= R1_Pin;
+    StepApp(510,2200,true);
+    assert(Motor_Read()->requested.left_percent > 0 && Motor_Read()->requested.right_percent == 0);
+    assert(htim1.Instance->CCR[2] == 8500 && htim1.Instance->CCR[3] == 8500);
+    uint32_t through_ms = mock_tick + ENCODER_PROGRESS_TIMEOUT_MS + 50;
+    while (mock_tick < through_ms) {
+        if ((mock_tick + 1) % ENCODER_PERIOD_MS == 0u) {
+            htim3.Instance->CNT += 2 * CAR_LEFT_ENCODER_SIGN;
+        }
+        StepApp(mock_tick + 1,2200,false);
+    }
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->encoder_ok);
+    StepApp(mock_tick + 150,700,true);
+    assert(App_Status()->state == CAR_STOPPING && Motor_Read()->braking);
+}
+
+static void TestTrackingRejectsAllBlack(void)
+{
+    GPIOA->levels |= L1_Pin | R1_Pin;
+    GPIOB->levels |= PROBE_KEY_Pin | L2_Pin | L3_Pin | L4_Pin | R4_Pin | R3_Pin | R2_Pin;
+    App_Init(150, TRACK_DRIVE_SPEED_PI, &test_speed);
+    StepApp(400,2200,false);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(450,2200,true);
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_INIT);
+    assert(!Motor_Read()->run_request && !App_Calibration()->active);
+}
+
+static void TestDefaultSpeedApplication(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init(150, TRACK_DRIVE_SPEED_PI, &default_speed_profile);
+    StepApp(400,2200,false);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(680,2200,true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    WheelDuty centered = Motor_Read()->requested;
+    assert(centered.left_percent > 0 && centered.right_percent > 0);
+    assert(centered.left_percent <= CAR_SPEED_PWM_MAX_PERCENT);
+    assert(centered.right_percent <= CAR_SPEED_PWM_MAX_PERCENT);
+
+    GPIOB->levels &= ~(L4_Pin | R4_Pin);
+    R1_GPIO_Port->levels |= R1_Pin;
+    StepApp(710,2200,true);
+    assert(Motor_Read()->requested.right_percent < centered.right_percent);
+
+    R1_GPIO_Port->levels &= ~R1_Pin;
+    GPIOB->levels |= L4_Pin | R4_Pin;
+    uint32_t through_ms = mock_tick + ENCODER_PROGRESS_TIMEOUT_MS + 100;
+    while (mock_tick < through_ms && App_Status()->state == CAR_TRACKING) {
+        if ((mock_tick + 1) % ENCODER_PERIOD_MS == 0u) {
+            htim4.Instance->CNT += 2 * CAR_RIGHT_ENCODER_SIGN;
+        }
+        StepApp(mock_tick + 1,2200,false);
+    }
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_ENCODER);
+    assert(Motor_Read()->braking && !Motor_Read()->run_request && !App_Status()->optical_on);
+}
+
+static void TestCalibration(void)
+{
+    GPIOA->levels |= L1_Pin | R1_Pin;
+    GPIOB->levels |= PROBE_KEY_Pin | L2_Pin | L3_Pin | L4_Pin | R4_Pin | R3_Pin | R2_Pin;
+    App_Init(150, TRACK_DRIVE_CALIBRATION, NULL);
+    StepApp(400,2200,false);
+    assert(!App_Calibration()->active && !Motor_Read()->run_request);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(450,2200,true);
+    assert(App_Calibration()->active && App_Calibration()->samples == 0);
+    assert(Motor_Read()->requested.left_percent == CAR_CALIBRATION_PWM_PERCENT);
+    uint32_t through_ms = mock_tick + CALIBRATION_SETTLE_MS + CALIBRATION_SAMPLE_MS;
+    while (mock_tick < through_ms) {
+        if ((mock_tick + 1) % ENCODER_PERIOD_MS == 0u) {
+            htim3.Instance->CNT += 2 * CAR_LEFT_ENCODER_SIGN;
+            htim4.Instance->CNT += 3 * CAR_RIGHT_ENCODER_SIGN;
+        }
+        StepApp(mock_tick + 1,2200,false);
+    }
+    const MotorCalibration *result = App_Calibration();
+    float mm_per_count = CAR_PI * CAR_WHEEL_DIAMETER_MM / CAR_DEFAULT_COUNTS_PER_REV;
+    assert(result->complete && !result->active);
+    assert(result->samples == CALIBRATION_SAMPLE_MS / ENCODER_PERIOD_MS);
+    assert(result->trace_count >= CALIBRATION_SETTLE_MS / ENCODER_PERIOD_MS - 1);
+    assert(result->trace[result->trace_count - 1].elapsed_ms < CALIBRATION_SETTLE_MS);
+    assert(fabsf(result->mean.left_mm_s - 400 * mm_per_count) < 0.01f);
+    assert(fabsf(result->mean.right_mm_s - 600 * mm_per_count) < 0.01f);
+    assert(App_Status()->state == CAR_FINISHED && Motor_Read()->braking && Motor_Read()->run_request);
+    assert(!App_Status()->optical_on);
+}
+
+static void TestCalibrationAbort(void)
+{
+    GPIOB->levels |= PROBE_KEY_Pin | L4_Pin | R4_Pin;
+    App_Init(150, TRACK_DRIVE_CALIBRATION, NULL);
+    StepApp(400,2200,false);
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(490,2200,true);
+    assert(App_Calibration()->active);
+    StepApp(620,700,true);
+    assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_OBSTACLE);
+    assert(!App_Calibration()->active && !App_Calibration()->complete);
+    assert(Motor_Read()->braking && !Motor_Read()->run_request && !App_Status()->optical_on);
 }
 
 /* 独立模拟器通过四条边求第一处交点，不借用待测拟合器。 */
@@ -446,16 +663,17 @@ static void SimulateProbe(bool interrupt_marking)
     const CarPose start = Motor_Read()->pose;
     TargetModel model = {.center={start.x_mm+280,start.y_mm+6},.yaw_rad=1.54f};
     const float counts_per_mm = CAR_DEFAULT_COUNTS_PER_REV/(CAR_PI*CAR_WHEEL_DIAMETER_MM);
-    float left_counts = (float)htim3.Instance->CNT;
-    float right_counts = (float)htim4.Instance->CNT;
+    /* 按 16 位计数器解释初值，避免回绕后的无符号大数吞掉每步小增量。 */
+    float left_counts = (float)(int16_t)(uint16_t)htim3.Instance->CNT;
+    float right_counts = (float)(int16_t)(uint16_t)htim4.Instance->CNT;
     bool motion_after_mark = false;
     while (mock_tick < 1800u + PROBE_TIMEOUT_MS && App_Status()->state == CAR_PROBING) {
         ++mock_tick;
         const MotorStatus *motor = Motor_Read();
         if (motor->run_request && !motor->braking) {
             motion_after_mark |= App_Target()->emitted_mask != 0u;
-            left_counts += motor->requested.left_percent * 0.007f * counts_per_mm;
-            right_counts += motor->requested.right_percent * 0.007f * counts_per_mm;
+            left_counts += motor->requested.left_percent * 0.007f * counts_per_mm * CAR_LEFT_ENCODER_SIGN;
+            right_counts += motor->requested.right_percent * 0.007f * counts_per_mm * CAR_RIGHT_ENCODER_SIGN;
             htim3.Instance->CNT = (uint16_t)lroundf(left_counts);
             htim4.Instance->CNT = (uint16_t)lroundf(right_counts);
         }
@@ -537,6 +755,11 @@ int main(int argc, char **argv)
         {"startup",TestStartup},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
         {"motor_pwm",TestMotorPwm},{"ranging",TestRange},{"parking",TestParking},
         {"tracking_without_ultrasonic_stop",TestTrackingWithoutUltrasonicStop},
+        {"encoder_progress_timeout",TestEncoderProgressTimeout},
+        {"speed_tracking",TestSpeedTracking},{"speed_control",TestSpeedControl},{"speed_application",TestSpeedApplication},
+        {"tracking_rejects_all_black",TestTrackingRejectsAllBlack},
+        {"default_speed_application",TestDefaultSpeedApplication},
+        {"calibration",TestCalibration},{"calibration_abort",TestCalibrationAbort},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},
         {"target_mission",TestTargetMission},{"optical_interlock",TestOpticalInterlock},{"full_probe",TestFullProbe},{"signal_timing",TestSignals}
     };

@@ -1,20 +1,13 @@
 /*
- * 将数字黑线偏差或 TURN_CTL 转为差速命令。无权控制电机许可。
- * app 按固定周期调用。观察 derivative、状态及两轮请求百分比。
+ * 共享黑线识别历史和丢线保护。闭环路径给出轮速目标，开环保留占空比对照。
  */
 #include "tracking.h"
 #include <math.h>
 
-TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarConfig *config,
-                               IrReading reading, uint32_t now_ms, float travel_mm, WheelDuty *duty)
+static TrackingResult UpdateLine(Tracking *tracking, IrReading reading, uint32_t now_ms, float travel_mm)
 {
-    *duty = (WheelDuty){0};
-    if (reading.state == IR_FAULT || (mode == ANALOG_DIRECT && !reading.turn_valid)) {
+    if (reading.state == IR_FAULT) {
         return TRACK_STOP;
-    }
-    if (config->speed_percent <= 0) {
-        *tracking = (Tracking){0};
-        return TRACK_OK;
     }
     if (reading.state != IR_NORMAL) {
         if (!tracking->recovering) {
@@ -26,11 +19,6 @@ TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarC
             travel_mm - tracking->lost_since_mm >= LINE_RECOVERY_MM) {
             return TRACK_STOP;
         }
-        float base_percent = fminf(config->speed_percent, CAR_LINE_RECOVERY_DUTY);
-        float steer = Car_Clamp(tracking->previous_error * CAR_LINE_RECOVERY_GAIN,
-                                -base_percent * CAR_LINE_RECOVERY_STEER_RATIO, base_percent * CAR_LINE_RECOVERY_STEER_RATIO);
-        duty->left_percent = base_percent + steer;
-        duty->right_percent = base_percent - steer;
         return TRACK_RECOVERING;
     }
 
@@ -49,6 +37,33 @@ TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarC
     tracking->last_ms = now_ms;
     tracking->derivative = derivative;
     tracking->previous_error = reading.error;
+    return TRACK_OK;
+}
+
+TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarConfig *config,
+                               IrReading reading, uint32_t now_ms, float travel_mm, WheelDuty *duty)
+{
+    *duty = (WheelDuty){0};
+    if (reading.state == IR_FAULT || (mode == ANALOG_DIRECT && !reading.turn_valid)) {
+        return TRACK_STOP;
+    }
+    if (config->speed_percent <= 0) {
+        *tracking = (Tracking){0};
+        return TRACK_OK;
+    }
+    TrackingResult result = UpdateLine(tracking, reading, now_ms, travel_mm);
+    if (result == TRACK_STOP) {
+        return result;
+    }
+    if (result == TRACK_RECOVERING) {
+        float base_percent = fminf(config->speed_percent, CAR_LINE_RECOVERY_DUTY);
+        float limit_percent = base_percent * CAR_LINE_RECOVERY_STEER_RATIO;
+        float steer_percent = Car_Clamp(tracking->previous_error * CAR_LINE_RECOVERY_GAIN,
+                                        -limit_percent, limit_percent);
+        *duty = (WheelDuty){base_percent + steer_percent, base_percent - steer_percent};
+        return result;
+    }
+    float derivative = tracking->derivative;
     float steering_percent;
     if (mode == DIGITAL_PD) {
         /* u = Kp*e + Kd*de/dt，u 是在两轮基准占空比上加减的百分点。 */
@@ -65,4 +80,33 @@ TrackingResult Tracking_Update(Tracking *tracking, TrackingMode mode, const CarC
     duty->left_percent = Car_Clamp(base_percent + steering_percent, 0, 100);
     duty->right_percent = Car_Clamp(base_percent - steering_percent, 0, 100);
     return TRACK_OK;
+}
+
+TrackingResult Tracking_UpdateSpeed(Tracking *tracking, const TrackingSpeedConfig *config,
+                                    IrReading reading, uint32_t now_ms, float travel_mm, WheelSpeed *target)
+{
+    *target = (WheelSpeed){0};
+    TrackingResult result = UpdateLine(tracking, reading, now_ms, travel_mm);
+    if (result == TRACK_STOP) {
+        return result;
+    }
+
+    float base_mm_s, steer_mm_s;
+    if (result == TRACK_RECOVERING) {
+        /* 丢线时沿最后一次偏差方向低速找线，使用独立的速度和转向增益。 */
+        base_mm_s = config->recovery_mm_s;
+        float limit_mm_s = base_mm_s * config->recovery_steer_ratio;
+        steer_mm_s = Car_Clamp(config->recovery_steer_gain * tracking->previous_error, -limit_mm_s, limit_mm_s);
+    } else {
+        float derivative = tracking->derivative;
+        /* PD 的输出是两轮速度差的一半，入弯减速作用在两轮共同的目标速度上。 */
+        steer_mm_s = Car_Clamp(config->kp * reading.error + config->kd * derivative,
+                               -config->steer_max_mm_s, config->steer_max_mm_s);
+        float reduction_mm_s = config->curve_error_gain * fabsf(reading.error) +
+                               config->curve_rate_gain * fabsf(derivative);
+        base_mm_s = fmaxf(config->cruise_mm_s - reduction_mm_s, config->cruise_mm_s * CAR_LINE_CURVE_MIN_FACTOR);
+    }
+    target->left_mm_s = Car_Clamp(base_mm_s + steer_mm_s, 0, config->max_mm_s);
+    target->right_mm_s = Car_Clamp(base_mm_s - steer_mm_s, 0, config->max_mm_s);
+    return result;
 }

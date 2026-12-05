@@ -9,6 +9,7 @@ typedef struct {
     float left_mm_s, right_mm_s, travel_mm;
     WheelDuty requested;
     bool encoder_ok, run_request, braking, stopped;
+    uint32_t speed_sample_ms;
 } MotorStatus;
 
 bool Motor_Init(const CarConfig *config);
