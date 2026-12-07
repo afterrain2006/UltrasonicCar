@@ -11,6 +11,7 @@ static const CarConfig *settings;
 static uint32_t left_progress_ms, right_progress_ms;
 static MotorStatus status;
 static uint16_t left_previous, right_previous;
+static int64_t settled_left_counts, settled_right_counts;
 static uint32_t last_sample_ms, last_motion_ms, control_since_ms;
 
 static void WritePwm(float left_in1_percent, float left_in2_percent, float right_in1_percent, float right_in2_percent)
@@ -45,6 +46,11 @@ bool Motor_Init(const CarConfig *config)
             return false;
         }
     }
+    status.requested = (WheelDuty){0};
+    status.command = (MotorCommand){
+        .left = {.duty_percent = 100.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+        .right = {.duty_percent = 100.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+    };
     status.braking = true;
     if (HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL) != HAL_OK ||
         HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL) != HAL_OK) {
@@ -58,22 +64,107 @@ bool Motor_Init(const CarConfig *config)
     return true;
 }
 
-/* 两轮请求以有符号百分比表示。只保存请求，由 Motor_Update 更新硬件。 */
+static WheelCommand SanitizeWheelCommand(WheelCommand command, float *requested_percent)
+{
+    WheelCommand clean = {.duty_percent = 0.0f, .mode = WHEEL_ACT_DRIVE_FAST_DECAY};
+    *requested_percent = 0.0f;
+    if (!isfinite(command.duty_percent)) {
+        return clean;
+    }
+    if (command.mode == WHEEL_ACT_DYNAMIC_BRAKE) {
+        clean.mode = WHEEL_ACT_DYNAMIC_BRAKE;
+        clean.duty_percent = Car_Clamp(command.duty_percent, CAR_BRAKE_PWM_MIN_AWAKE_PERCENT, 100.0f);
+        /* 动态制动不要求正向驱动，requested 保持 0，避免误触发驱动堵转保护。 */
+        *requested_percent = 0.0f;
+    } else if (command.mode == WHEEL_ACT_DRIVE_SLOW_DECAY) {
+        clean.mode = WHEEL_ACT_DRIVE_SLOW_DECAY;
+        clean.duty_percent = Car_Clamp(command.duty_percent, 0.0f, 100.0f);
+        *requested_percent = clean.duty_percent;
+    } else if (command.mode == WHEEL_ACT_REVERSE_SLOW_DECAY) {
+        clean.mode = WHEEL_ACT_REVERSE_SLOW_DECAY;
+        clean.duty_percent = Car_Clamp(command.duty_percent, 0.0f, 100.0f);
+        *requested_percent = -clean.duty_percent;
+    } else {
+        clean.mode = WHEEL_ACT_DRIVE_FAST_DECAY;
+        clean.duty_percent = Car_Clamp(command.duty_percent, -100.0f, 100.0f);
+        *requested_percent = clean.duty_percent;
+    }
+    return clean;
+}
+
+static void ComputeWheelPwm(WheelCommand command, int motor_sign, float *in1_percent, float *in2_percent)
+{
+    if (command.mode == WHEEL_ACT_DYNAMIC_BRAKE) {
+        float brake_percent = Car_Clamp(command.duty_percent, CAR_BRAKE_PWM_MIN_AWAKE_PERCENT, 100.0f);
+        /* 同一 TIM1 计数器同步输出双高脉冲：前 brake% 低侧制动，后 (100-brake)% 高阻滑行。 */
+        *in1_percent = brake_percent;
+        *in2_percent = brake_percent;
+        return;
+    }
+    if (command.mode == WHEEL_ACT_DRIVE_SLOW_DECAY) {
+        float drive_percent = Car_Clamp(command.duty_percent, 0.0f, 100.0f);
+        /* 驱-刹混合（慢衰减）：周期内 (100-drive)% 双高制动，drive% 正向驱动。 */
+        if (motor_sign >= 0) {
+            *in1_percent = 100.0f;
+            *in2_percent = 100.0f - drive_percent;
+        } else {
+            *in1_percent = 100.0f - drive_percent;
+            *in2_percent = 100.0f;
+        }
+        return;
+    }
+
+    if (command.mode == WHEEL_ACT_REVERSE_SLOW_DECAY) {
+        float rev_percent = Car_Clamp(command.duty_percent, 0.0f, 100.0f);
+        /* 慢衰减反向制动：周期内 (100-rev)% 双高动态制动，rev% 反向转矩，消除快衰减滑行死区。 */
+        if (motor_sign >= 0) {
+            *in1_percent = 100.0f - rev_percent;
+            *in2_percent = 100.0f;
+        } else {
+            *in1_percent = 100.0f;
+            *in2_percent = 100.0f - rev_percent;
+        }
+        return;
+    }
+
+    float signed_percent = command.duty_percent * (float)motor_sign;
+    /* DRV8871 双输入：正转调 IN1，反转调 IN2，零请求时双高制动。 */
+    if (signed_percent > 0.0f) {
+        *in1_percent = signed_percent;
+        *in2_percent = 0.0f;
+    } else if (signed_percent < 0.0f) {
+        *in1_percent = 0.0f;
+        *in2_percent = -signed_percent;
+    } else {
+        *in1_percent = 100.0f;
+        *in2_percent = 100.0f;
+    }
+}
+
+/* 两轮请求以模式与占空比表示。只保存请求，由 Motor_Update 更新硬件。 */
+void Motor_SetCommand(MotorCommand command)
+{
+    status.command.left = SanitizeWheelCommand(command.left, &status.requested.left_percent);
+    status.command.right = SanitizeWheelCommand(command.right, &status.requested.right_percent);
+}
+
+/* 两轮请求以有符号百分比表示。保留兼容接口，默认快衰减驱动模式。 */
 void Motor_Set(float left_percent, float right_percent)
 {
-    status.requested = (WheelDuty){0};
-    if (isfinite(left_percent)) {
-        status.requested.left_percent = Car_Clamp(left_percent, -100, 100);
-    }
-    if (isfinite(right_percent)) {
-        status.requested.right_percent = Car_Clamp(right_percent, -100, 100);
-    }
+    Motor_SetCommand((MotorCommand){
+        .left = {.duty_percent = left_percent, .mode = WHEEL_ACT_DRIVE_FAST_DECAY},
+        .right = {.duty_percent = right_percent, .mode = WHEEL_ACT_DRIVE_FAST_DECAY},
+    });
 }
 
 /* 普通停车只用 DRV8871 双高制动，保持 MCU_RUN。 */
 void Motor_Brake(void)
 {
     status.requested = (WheelDuty){0};
+    status.command = (MotorCommand){
+        .left = {.duty_percent = 100.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+        .right = {.duty_percent = 100.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+    };
     if (status.braking) {
         return;
     }
@@ -162,9 +253,6 @@ static void SampleEncoder(uint32_t now_ms, bool driving)
         now_ms - right_progress_ms >= ENCODER_PROGRESS_TIMEOUT_MS) {
         status.encoder_ok = false;
     }
-    if (left_delta_counts != 0 || right_delta_counts != 0) {
-        last_motion_ms = now_ms;
-    }
     const float mm_per_count = CAR_PI * CAR_WHEEL_DIAMETER_MM / settings->counts_per_revolution;
     float left_mm = (float)left_delta_counts * mm_per_count;
     float right_mm = (float)right_delta_counts * mm_per_count;
@@ -177,7 +265,28 @@ static void SampleEncoder(uint32_t now_ms, bool driving)
         status.travel_mm += (fabsf(left_mm) + fabsf(right_mm)) * 0.5f;
         Motor_Integrate(&status.pose, left_mm, right_mm, settings->track_mm);
     }
-    status.stopped = status.encoder_ok && now_ms - last_motion_ms >= ENCODER_SETTLED_MS;
+    if (status.braking && status.stopped) {
+        /* 停稳制动并撤销 MCU_RUN 点亮 LED1 时，忽略 <6 脉冲(~0.9 mm)的齿轮回差/蜂鸣器微振，
+         * 防止打靶期间误触发 CAR_REASON_INTERLOCK；真实滑动 >=1 mm 仍立即打破 stopped。 */
+        int64_t dl = status.left_counts - settled_left_counts;
+        int64_t dr = status.right_counts - settled_right_counts;
+        if (dl >= 6 || dl <= -6 || dr >= 6 || dr <= -6) {
+            last_motion_ms = now_ms;
+            status.stopped = false;
+        } else if (!status.encoder_ok) {
+            status.stopped = false;
+        }
+    } else {
+        if (left_delta_counts != 0 || right_delta_counts != 0) {
+            last_motion_ms = now_ms;
+        }
+        bool now_stopped = status.encoder_ok && now_ms - last_motion_ms >= ENCODER_SETTLED_MS;
+        if (now_stopped) {
+            settled_left_counts = status.left_counts;
+            settled_right_counts = status.right_counts;
+        }
+        status.stopped = now_stopped;
+    }
 }
 
 /* 主循环调用。不可由多个调用者同时写 PWM 或请求运行。 */
@@ -192,33 +301,11 @@ void Motor_Update(void)
         return;
     }
     if (driving) {
-        float left_percent = status.requested.left_percent * CAR_LEFT_MOTOR_SIGN;
-        float right_percent = status.requested.right_percent * CAR_RIGHT_MOTOR_SIGN;
         float left_in1_percent, left_in2_percent;
         float right_in1_percent, right_in2_percent;
 
-        /* DRV8871 双输入：正转调 IN1，反转调 IN2，零请求时双高制动。 */
-        if (left_percent > 0) {
-            left_in1_percent = left_percent;
-            left_in2_percent = 0;
-        } else if (left_percent < 0) {
-            left_in1_percent = 0;
-            left_in2_percent = -left_percent;
-        } else {
-            left_in1_percent = 100;
-            left_in2_percent = 100;
-        }
-
-        if (right_percent > 0) {
-            right_in1_percent = right_percent;
-            right_in2_percent = 0;
-        } else if (right_percent < 0) {
-            right_in1_percent = 0;
-            right_in2_percent = -right_percent;
-        } else {
-            right_in1_percent = 100;
-            right_in2_percent = 100;
-        }
+        ComputeWheelPwm(status.command.left, CAR_LEFT_MOTOR_SIGN, &left_in1_percent, &left_in2_percent);
+        ComputeWheelPwm(status.command.right, CAR_RIGHT_MOTOR_SIGN, &right_in1_percent, &right_in2_percent);
         WritePwm(left_in1_percent, left_in2_percent, right_in1_percent, right_in2_percent);
     }
 }

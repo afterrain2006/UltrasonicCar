@@ -97,6 +97,53 @@ static void TestSpeedTracking(void)
     assert(target.left_mm_s == 0 && target.right_mm_s == 0);
     assert(Tracking_UpdateSpeed(&tracking,&test_speed.line,center,18,1+LINE_RECOVERY_MM,&target) == TRACK_OK);
     assert(tracking.derivative == 0);
+
+    /* 验证急 S 弯高速过零触发微分减速，而直道小幅回中不误减速。 */
+    Tracking s_track = {0};
+    TrackingSpeedConfig s_cfg = default_speed_profile.line;
+    IrReading right_mid = Infrared_Decode(0x60,&defaults); /* error = +4 */
+    IrReading right_one = Infrared_Decode(0x10,&defaults); /* error = +1 */
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,right_mid,100,0,&target) == TRACK_OK);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,center,120,0,&target) == TRACK_OK);
+    assert(fabsf(s_track.derivative) > CAR_SPEED_S_CURVE_RATE_THRESHOLD);
+    assert(s_track.last_base_mm_s < s_cfg.cruise_mm_s - 50.0f);
+
+    s_track = (Tracking){0};
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,right_one,100,0,&target) == TRACK_OK);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,center,120,0,&target) == TRACK_OK);
+    assert(fabsf(s_track.derivative) <= CAR_SPEED_S_CURVE_RATE_THRESHOLD);
+    assert(s_track.last_base_mm_s == s_cfg.cruise_mm_s);
+
+    /* 验证单格缺口 0xb0 (10110000) 在闭环内直接修补为单线 0xf0 (e=+4.0) 且保留连续微分 D。 */
+    IrReading gap_glitch = Infrared_Decode(0xb0,&defaults);
+    assert(gap_glitch.state == IR_MULTIPLE);
+    s_track = (Tracking){0};
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,Infrared_Decode(0x30,&defaults),200,0,&target) == TRACK_OK);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,gap_glitch,220,10,&target) == TRACK_OK);
+    assert(s_track.previous_error == 4.0f && s_track.derivative > 0.0f && !s_track.recovering);
+
+    /* 验证真正双线 0x81 (10000001) 不被误修补：<=30ms 平滑保速，超时后退回低速找线与丢线停机。 */
+    IrReading dual_line = Infrared_Decode(0x81,&defaults);
+    assert(dual_line.state == IR_MULTIPLE);
+    s_track = (Tracking){0};
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,Infrared_Decode(0x30,&defaults),200,0,&target) == TRACK_OK);
+    float prev_base = s_track.last_base_mm_s;
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,dual_line,220,10,&target) == TRACK_RECOVERING);
+    assert(s_track.last_base_mm_s == prev_base && s_track.last_base_mm_s > s_cfg.recovery_mm_s);
+    assert(target.left_mm_s > target.right_mm_s);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,dual_line,220u + CAR_SPEED_IR_MULTIPLE_HOLD_MS + 2u,20,&target) == TRACK_RECOVERING);
+    assert(s_track.last_base_mm_s == s_cfg.recovery_mm_s);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,dual_line,220u + LINE_RECOVERY_MS,30,&target) == TRACK_STOP);
+
+    /* 验证防跨端瞬移保护：+7 -> -7 在 120 ms 内必须拒收并维持原方向找线，超过 120 ms 允许重新捕获。 */
+    s_track = (Tracking){0};
+    IrReading far_right = Infrared_Decode(0x80,&defaults); /* +7 */
+    IrReading far_left = Infrared_Decode(0x01,&defaults);  /* -7 */
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,far_right,300,0,&target) == TRACK_OK);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,far_left,340,10,&target) == TRACK_RECOVERING);
+    assert(s_track.previous_error == 7.0f && target.left_mm_s > target.right_mm_s);
+    assert(Tracking_UpdateSpeed(&s_track,&s_cfg,far_left,450,20,&target) == TRACK_OK);
+    assert(s_track.previous_error == -7.0f && target.right_mm_s > target.left_mm_s);
 }
 
 static void TestSpeedControl(void)
@@ -189,6 +236,19 @@ static void TestMotorPwm(void)
     mock_tick = ENCODER_PERIOD_MS + ENCODER_SETTLED_MS;
     Motor_Update();
     assert(Motor_IsStopped() && Motor_Read()->braking && mock_run_drops == 0);
+
+    /* 停稳制动后允许 <6 脉冲(~0.9 mm)回差/蜂鸣器微振不破停稳；真实滑动 >=6 脉冲立即判未停稳。 */
+    mock_tick += ENCODER_PERIOD_MS;
+    htim3.Instance->CNT -= 2;
+    Motor_Update();
+    assert(Motor_IsStopped());
+    mock_tick += ENCODER_PERIOD_MS;
+    htim3.Instance->CNT -= 4;
+    Motor_Update();
+    assert(!Motor_IsStopped());
+    mock_tick += ENCODER_SETTLED_MS;
+    Motor_Update();
+    assert(Motor_IsStopped());
 
     /* 保持 MCU_RUN，原地恢复运动不进入初次接管延时。 */
     Motor_Set(30,0);
@@ -298,12 +358,14 @@ static void TestParking(void)
     StepApp(541,700,true);
     assert(App_Status()->state == CAR_STOPPING && App_Status()->reason == CAR_REASON_OBSTACLE);
     assert(htim1.Instance->CCR[0] == 8500 && htim1.Instance->CCR[3] == 8500);
+    /* 遇障停车先装四路全高再撤销 MCU_RUN 以点亮硬件刹车灯 LED1，且无争用丢权。 */
+    assert(!Motor_Read()->run_request && mock_unbraked_run_drops == 0);
     StepApp(550,700,false);
-    assert(Motor_Read()->run_request && Motor_Read()->braking && !Motor_IsStopped());
+    assert(!Motor_Read()->run_request && Motor_Read()->braking && !Motor_IsStopped());
     StepApp(800,2200,false);
-    assert(App_Status()->buzzer_on && Motor_IsStopped() && Motor_Read()->run_request);
+    assert(App_Status()->buzzer_on && Motor_IsStopped() && !Motor_Read()->run_request);
     StepApp(1750,2200,false);
-    assert(App_Status()->state == CAR_WAIT_PROBE && !App_Status()->buzzer_on);
+    assert(App_Status()->state == CAR_WAIT_PROBE && !App_Status()->buzzer_on && !Motor_Read()->run_request);
     StepApp(1800,2200,false);
     assert(App_Status()->state == CAR_WAIT_PROBE);
     GPIOB->levels &= ~PROBE_KEY_Pin;
@@ -314,11 +376,14 @@ static void TestParking(void)
     GPIOB->levels &= ~PROBE_KEY_Pin;
     StepApp(1880,2200,false);
     assert(App_Status()->state == CAR_PROBING && !App_Status()->optical_on);
-    assert(App_Target()->phase == TARGET_SCAN && Motor_Read()->run_request && mock_run_drops == 0);
+    assert(App_Target()->phase == TARGET_SCAN && Motor_Read()->run_request && mock_unbraked_run_drops == 0);
     GPIOB->levels &= ~RUN_EN_Pin;
     StepApp(1900,2200,false);
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert(!Motor_Read()->run_request && !App_Status()->optical_on);
+    /* 锁存首次遇障停车快照，不应被后续关停 RUN_EN 覆盖。 */
+    assert(App_FaultSnapshot()->event_type == 2u && App_FaultSnapshot()->reason == CAR_REASON_OBSTACLE);
+    assert(App_FaultSnapshot()->range_state == RANGE_VALID && App_FaultSnapshot()->range_distance_mm <= 150u);
 }
 
 static void TestTrackingWithoutUltrasonicStop(void)
@@ -411,6 +476,8 @@ static void TestTrackingRejectsAllBlack(void)
     StepApp(450,2200,true);
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_INIT);
     assert(!Motor_Read()->run_request && !App_Calibration()->active);
+    assert(App_FaultSnapshot()->event_type == 1u && App_FaultSnapshot()->ir_state == IR_ALL_BLACK);
+    assert((App_FaultSnapshot()->flags & 0x07u) == 0x03u); /* timing=1, range_ok=1, ir_ok=0 */
 }
 
 static void TestStraightSpeedApplication(void)
@@ -446,9 +513,27 @@ static void TestDefaultSpeedApplication(void)
     assert(centered.left_percent <= CAR_SPEED_PWM_MAX_PERCENT);
     assert(centered.right_percent <= CAR_SPEED_PWM_MAX_PERCENT);
 
+    /* 验证 500->290 mm 障碍预减速带（单测 stop=150，500->150 区间）：240 mm (1400 us) 高速接近触发 B1 预制动。 */
+    uint32_t prebrake_end = mock_tick + 120u;
+    while (mock_tick < prebrake_end) {
+        if ((mock_tick + 1) % ENCODER_PERIOD_MS == 0u) {
+            htim3.Instance->CNT += 18 * CAR_LEFT_ENCODER_SIGN;
+            htim4.Instance->CNT += 18 * CAR_RIGHT_ENCODER_SIGN;
+        }
+        StepApp(mock_tick + 1, 1400, false);
+    }
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    assert(Motor_Read()->command.left.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    assert(Motor_Read()->command.right.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    /* 障碍移除（549 mm = 3200 us > 500 mm）后恢复正向驱动。 */
+    StepApp(mock_tick + 90u, 3200, true);
+    assert(App_Status()->state == CAR_TRACKING);
+    assert(Motor_Read()->command.left.mode == WHEEL_ACT_DRIVE_FAST_DECAY);
+    centered = Motor_Read()->requested;
+
     GPIOB->levels &= ~(L4_Pin | R4_Pin);
     R1_GPIO_Port->levels |= R1_Pin;
-    StepApp(710,2200,true);
+    StepApp(mock_tick + 30u,3200,true);
     assert(Motor_Read()->requested.right_percent < centered.right_percent);
 
     R1_GPIO_Port->levels &= ~R1_Pin;
@@ -574,6 +659,71 @@ static void TestTargetGeometry(void)
     }
     TargetRoute route;
     assert(!Target_FindRoute(actual,actual.center,(Point){0,0},margin,NULL,&route));
+
+    /* 实车 26 点 HC-SR04 扫描回归验证：15 点纸盒近景(279~307 mm) + 11 点背景杂波(559~575 mm)必须稳定拟合成功。 */
+    static const struct { float ang_deg; float dist_mm; } real_scan[] = {
+        {-71.1f,307},{-68.1f,293},{-65.1f,284},{-62.1f,301},{-59.1f,296},
+        {-56.1f,279},{-53.1f,279},{-50.1f,279},{-47.1f,279},{-44.1f,279},
+        {-41.1f,279},{-38.1f,287},{-35.1f,302},{-32.1f,301},{-29.1f,301},
+        {-26.1f,575},{-23.1f,575},{-17.1f,574},{-14.1f,574},{-11.1f,564},
+        {-8.1f,564},{-5.1f,564},{-2.1f,559},{0.9f,559},{3.9f,564},{4.9f,559}
+    };
+    Target real_t = {0};
+    CarPose real_pose = {.x_mm = 525.6f - CAR_SENSOR_FORWARD_MM * cosf(-51.1f * (CAR_PI / 180.0f)),
+                         .y_mm = -414.2f - CAR_SENSOR_FORWARD_MM * sinf(-51.1f * (CAR_PI / 180.0f)),
+                         .heading_rad = -51.1f * (CAR_PI / 180.0f)};
+    for (unsigned i = 0; i < sizeof real_scan / sizeof real_scan[0]; ++i) {
+        int16_t servo = (int16_t)lroundf(real_scan[i].ang_deg - (-51.1f));
+        real_t.observations[real_t.count++] = Target_Observe(real_pose, servo, real_scan[i].dist_mm);
+    }
+    Target_FitBegin(&real_t);
+    assert(real_t.count == 15u);
+    while (!Target_FitStep(&real_t, 20)) { }
+    printf("real_scan model=(%.1f,%.1f,%.2f) inliers=%u err=%.1f\n",
+           (double)real_t.best.center.x_mm, (double)real_t.best.center.y_mm,
+           (double)real_t.best.yaw_rad, real_t.best.inliers, (double)real_t.best.error_mm);
+    assert(real_t.fit_valid && real_t.best.inliers >= 10u && real_t.best.error_mm < 15.0f);
+
+    /* 实车第二面（50 mm 窄面）13 点 HC-SR04 复扫回归验证：绕行后漂移 ~64 mm 且窄面被波束展宽至 ~133 mm，仍须重锚定成功。 */
+    static const struct { int16_t servo_deg; float dist_mm; } real_face2[] = {
+        {-12,200},{-9,213},{-6,238},{-3,190},{0,203},{3,229},{6,241},
+        {9,219},{12,219},{15,219},{18,249},{21,229},{24,229}
+    };
+    Target face2_t = {.model = {.center = {606.8f, -61.9f}, .yaw_rad = 85.0f * (CAR_PI / 180.0f)},
+                      .face = 2u, .refine = true};
+    CarPose face2_pose = {.x_mm = 576.3f, .y_mm = -347.8f, .heading_rad = 85.5f * (CAR_PI / 180.0f)};
+    for (unsigned i = 0; i < sizeof real_face2 / sizeof real_face2[0]; ++i) {
+        face2_t.observations[face2_t.count++] = Target_Observe(face2_pose, real_face2[i].servo_deg, real_face2[i].dist_mm);
+    }
+    Target_FitBegin(&face2_t);
+    while (!Target_FitStep(&face2_t, 20)) { }
+    printf("real_face2 refine=(%.1f,%.1f,%.2f) inliers=%u err=%.1f\n",
+           (double)face2_t.best.center.x_mm, (double)face2_t.best.center.y_mm,
+           (double)face2_t.best.yaw_rad, face2_t.best.inliers, (double)face2_t.best.error_mm);
+    assert(face2_t.fit_valid && face2_t.best.inliers >= 6u);
+    assert(fabsf(face2_t.best.center.x_mm - 563.0f) < 25.0f && fabsf(face2_t.best.center.y_mm - (-128.0f)) < 25.0f);
+
+    /* 实车第四轮 A 面（150 mm 长面）13 点回波回归验证：±15° 波束展宽至 246 mm 时不得滑偏至一侧或偏倾 10°。 */
+    static const struct { float ang_deg; float dist_mm; } real_faceA[] = {
+        {-26.3f,299},{-22.3f,273},{-18.3f,285},{-14.3f,267},{-10.3f,258},{-6.3f,267},
+        {-2.3f,287},{1.7f,287},{5.7f,288},{9.7f,267},{13.7f,267},{17.7f,276},{21.7f,307}
+    };
+    Target faceA_t = {0};
+    CarPose faceA_pose = {.x_mm = 269.8f - CAR_SENSOR_FORWARD_MM * cosf(-2.3f * (CAR_PI / 180.0f)),
+                          .y_mm = -24.3f - CAR_SENSOR_FORWARD_MM * sinf(-2.3f * (CAR_PI / 180.0f)),
+                          .heading_rad = -2.3f * (CAR_PI / 180.0f)};
+    for (unsigned i = 0; i < sizeof real_faceA / sizeof real_faceA[0]; ++i) {
+        int16_t servo = (int16_t)lroundf(real_faceA[i].ang_deg - (-2.3f));
+        faceA_t.observations[faceA_t.count++] = Target_Observe(faceA_pose, servo, real_faceA[i].dist_mm);
+    }
+    Target_FitBegin(&faceA_t);
+    while (!Target_FitStep(&faceA_t, 20)) { }
+    printf("real_faceA fit=(%.1f,%.1f,%.1fdeg) inliers=%u err=%.1f\n",
+           (double)faceA_t.best.center.x_mm, (double)faceA_t.best.center.y_mm,
+           (double)(faceA_t.best.yaw_rad * 180.0f / CAR_PI), faceA_t.best.inliers, (double)faceA_t.best.error_mm);
+    assert(faceA_t.fit_valid && faceA_t.best.inliers >= 10u);
+    assert(fabsf(faceA_t.best.center.y_mm - (-34.0f)) < 15.0f);
+    assert(fabsf(faceA_t.best.yaw_rad - CAR_PI * 0.5f) < 0.12f);
 }
 
 static void TestTargetFailures(void)
@@ -687,6 +837,7 @@ static void SimulateProbe(bool interrupt_marking)
     float left_counts = (float)(int16_t)(uint16_t)htim3.Instance->CNT;
     float right_counts = (float)(int16_t)(uint16_t)htim4.Instance->CNT;
     bool motion_after_mark = false;
+    assert(mock_unbraked_run_drops == 0u);
     while (mock_tick < 1800u + PROBE_TIMEOUT_MS && App_Status()->state == CAR_PROBING) {
         ++mock_tick;
         const MotorStatus *motor = Motor_Read();
@@ -699,14 +850,28 @@ static void SimulateProbe(bool interrupt_marking)
         }
         unsigned previous_triggers = mock_triggers;
         App_Update();
-        assert(Motor_Read()->run_request && mock_run_drops == 0);
-        assert((GPIOB->levels & MCU_RUN_Pin) != 0u);
+        assert(mock_unbraked_run_drops == 0u);
         if (App_Status()->optical_on) {
-            assert(Motor_IsStopped() && App_Status()->buzzer_on);
-            assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
+            /* 打靶发射激光期间必须停稳、四路全高、同步鸣叫，且撤销 MCU_RUN=0 点亮刹车灯 LED1。 */
+            assert(Motor_IsStopped() && App_Status()->buzzer_on && !Motor_Read()->run_request);
+            assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin | MCU_RUN_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
             for (unsigned i = 0; i < 4; ++i) {
                 assert(htim1.Instance->CCR[i] == 8500);
             }
+            /* 验证车尾左侧激光光束真正射向当前目标面中心（误差 < 25 mm）。 */
+            CarPose pose = Motor_Read()->pose;
+            float c = cosf(pose.heading_rad), s = sinf(pose.heading_rad);
+            Point laser_origin = {
+                pose.x_mm + CAR_LASER_FORWARD_MM * c - CAR_LASER_LEFT_MM * s,
+                pose.y_mm + CAR_LASER_FORWARD_MM * s + CAR_LASER_LEFT_MM * c
+            };
+            float beam_angle = pose.heading_rad + CAR_DEFAULT_LASER_OFFSET_DEG * (CAR_PI / 180.0f);
+            Point beam_dir = {cosf(beam_angle), sinf(beam_angle)};
+            Point fc = Target_FaceCenter(App_Target()->model, App_Target()->face);
+            float dx = fc.x_mm - laser_origin.x_mm, dy = fc.y_mm - laser_origin.y_mm;
+            float along = dx * beam_dir.x_mm + dy * beam_dir.y_mm;
+            float cross = fabsf(dx * beam_dir.y_mm - dy * beam_dir.x_mm);
+            assert(along > 50.0f && cross < 25.0f);
             if (interrupt_marking) {
                 break;
             }
@@ -719,21 +884,21 @@ static void SimulateProbe(bool interrupt_marking)
     }
     if (!interrupt_marking) {
         assert(App_Status()->state == CAR_FINISHED && App_Target()->emitted_mask == 15);
-        assert(motion_after_mark && Motor_IsStopped() && Motor_Read()->run_request);
+        assert(motion_after_mark && Motor_IsStopped() && !Motor_Read()->run_request);
         StepApp(mock_tick + 4000u,2200,false);
-        assert(App_Status()->state == CAR_FINISHED && Motor_Read()->braking && mock_run_drops == 0);
-        assert((GPIOB->levels & (MCU_RUN_Pin | LASER_EN_Pin | MCU_BUZZ_Pin)) == MCU_RUN_Pin);
+        assert(App_Status()->state == CAR_FINISHED && Motor_Read()->braking && mock_unbraked_run_drops == 0u);
+        assert((GPIOB->levels & (MCU_RUN_Pin | LASER_EN_Pin | MCU_BUZZ_Pin)) == 0u);
         return;
     }
 
     assert(App_Status()->state == CAR_PROBING && App_Target()->phase == TARGET_FIRE);
-    assert(Motor_IsStopped() && Motor_Read()->run_request);
-    assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
+    assert(Motor_IsStopped() && !Motor_Read()->run_request);
+    assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin | MCU_RUN_Pin)) == (LASER_EN_Pin | MCU_BUZZ_Pin));
     GPIOB->levels &= ~RUN_EN_Pin;
     App_Update();
     assert(App_Status()->state == CAR_FAULT && App_Status()->reason == CAR_REASON_RUN_EN);
     assert((GPIOB->levels & (LASER_EN_Pin | MCU_BUZZ_Pin | MCU_RUN_Pin)) == 0);
-    assert(mock_run_drops == 1 && mock_unbraked_run_drops == 0);
+    assert(mock_unbraked_run_drops == 0u);
 }
 
 static void TestOpticalInterlock(void)
@@ -769,16 +934,241 @@ static void TestSignals(void)
            (GPIO_MODER_MODE8_Msk | GPIO_MODER_MODE11_Msk));
 }
 
+static void TestMotorBrakeModes(void)
+{
+    mock_tick = 100u;
+    assert(Motor_Init(&defaults));
+    Motor_TakeControl();
+    Motor_Enable();
+    mock_tick += MOTOR_CONTROL_SETTLE_MS;
+
+    /* 方案 B1：可调动态制动应同步写入双高占空比，并守住最小唤醒占空比。 */
+    Motor_SetCommand((MotorCommand){
+        .left = {.duty_percent = 40.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+        .right = {.duty_percent = 1.0f, .mode = WHEEL_ACT_DYNAMIC_BRAKE},
+    });
+    Motor_Update();
+    assert(htim1.Instance->CCR[0] == 3400 && htim1.Instance->CCR[1] == 3400);
+    assert(htim1.Instance->CCR[2] == 425 && htim1.Instance->CCR[3] == 425);
+    assert(Motor_Read()->requested.left_percent == 0.0f && Motor_Read()->requested.right_percent == 0.0f);
+
+    /* 持续动态制动期间轮子停稳不应误触发驱动堵转保护。 */
+    for (unsigned step = 0; step < (ENCODER_PROGRESS_TIMEOUT_MS / ENCODER_PERIOD_MS) + 10u; ++step) {
+        mock_tick += ENCODER_PERIOD_MS;
+        Motor_Update();
+    }
+    assert(Motor_Read()->encoder_ok && Motor_Read()->run_request);
+
+    /* 方案 B2：驱-刹混合（慢衰减正转）IN1=100%, IN2=100-duty%，0% 等价双高满刹。 */
+    Motor_SetCommand((MotorCommand){
+        .left = {.duty_percent = 25.0f, .mode = WHEEL_ACT_DRIVE_SLOW_DECAY},
+        .right = {.duty_percent = 0.0f, .mode = WHEEL_ACT_DRIVE_SLOW_DECAY},
+    });
+    Motor_Update();
+    assert(htim1.Instance->CCR[0] == 8500 && htim1.Instance->CCR[1] == 6375);
+    assert(htim1.Instance->CCR[2] == 8500 && htim1.Instance->CCR[3] == 8500);
+
+    /* 方案 C：慢衰减反向制动 IN1=100-duty%, IN2=100%，与双高制动无缝衔接。 */
+    Motor_SetCommand((MotorCommand){
+        .left = {.duty_percent = 15.0f, .mode = WHEEL_ACT_REVERSE_SLOW_DECAY},
+        .right = {.duty_percent = 0.0f, .mode = WHEEL_ACT_REVERSE_SLOW_DECAY},
+    });
+    Motor_Update();
+    assert(htim1.Instance->CCR[0] == 7225 && htim1.Instance->CCR[1] == 8500);
+    assert(htim1.Instance->CCR[2] == 8500 && htim1.Instance->CCR[3] == 8500);
+
+    /* 慢衰减正向驱动若无编码器脉冲，仍必须保留 850 ms 堵转保护。 */
+    Motor_SetCommand((MotorCommand){
+        .left = {.duty_percent = 25.0f, .mode = WHEEL_ACT_DRIVE_SLOW_DECAY},
+        .right = {.duty_percent = 25.0f, .mode = WHEEL_ACT_DRIVE_SLOW_DECAY},
+    });
+    Motor_Update();
+    for (unsigned step = 0; step < (ENCODER_PROGRESS_TIMEOUT_MS / ENCODER_PERIOD_MS) + 5u; ++step) {
+        mock_tick += ENCODER_PERIOD_MS;
+        Motor_Update();
+    }
+    assert(!Motor_Read()->encoder_ok && !Motor_Read()->run_request && Motor_Read()->braking);
+}
+
+static void TestSpeedBrakeDynamic(void)
+{
+    /* 验证方案 B1（可调动态制动）迟滞进入/退出、纯积分冻结与无扰恢复。 */
+    SpeedProfile b1 = default_speed_profile;
+    b1.brake.mode = SPEED_BRAKE_DYNAMIC_PWM;
+    b1.filter_tau_ms = 0.0f;
+    assert(SpeedControl_IsConfigured(&b1));
+
+    SpeedControl ctrl = {.last_sample_ms = 0u};
+    MotorStatus motor = {.speed_sample_ms = SPEED_PERIOD_MS, .left_mm_s = 375.0f, .right_mm_s = 375.0f};
+    ctrl.left.target_mm_s = 375.0f;
+    ctrl.right.target_mm_s = 375.0f;
+    ctrl.left.integral_percent = 8.0f;
+
+    /* 高目标外轮轻载抖动(450 -> 545 mm/s, 超速 95 < 自适应进入门槛 120 mm/s) 不误触发动态制动。 */
+    SpeedControl outer_ctrl = {.last_sample_ms = 0u};
+    outer_ctrl.left.target_mm_s = 450.0f;
+    outer_ctrl.right.target_mm_s = 450.0f;
+    MotorStatus outer_motor = {.speed_sample_ms = SPEED_PERIOD_MS, .left_mm_s = 545.0f, .right_mm_s = 450.0f};
+    MotorCommand cmd = SpeedControl_UpdateCommand(&outer_ctrl, &b1, (WheelSpeed){450.0f, 450.0f}, &outer_motor, 100.0f);
+    assert(outer_ctrl.left.brake_state == WHEEL_BRAKE_STATE_DRIVE);
+    assert(cmd.left.mode == WHEEL_ACT_DRIVE_FAST_DECAY && cmd.left.duty_percent > 0.0f);
+
+    /* 小幅超速(55 mm/s < 自适应进入门槛 107 mm/s) 不进入动态制动。 */
+    cmd = SpeedControl_UpdateCommand(&ctrl, &b1, (WheelSpeed){320.0f, 320.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DRIVE);
+    assert(cmd.left.mode == WHEEL_ACT_DRIVE_FAST_DECAY && cmd.left.duty_percent > 0.0f);
+
+    /* 急弯大幅减速(375 -> 118 mm/s, 超速 257 >= 86.8 mm/s)：切入可调动态制动，纯冻结积分防止死区失速。 */
+    float frozen_integral = ctrl.left.integral_percent;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    cmd = SpeedControl_UpdateCommand(&ctrl, &b1, (WheelSpeed){118.0f, 118.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DYNAMIC);
+    assert(cmd.left.mode == WHEEL_ACT_DYNAMIC_BRAKE && cmd.left.duty_percent == 100.0f);
+    assert(ctrl.left.integral_percent == frozen_integral);
+
+    /* 减速过程中仍超速 48 mm/s（在退出阈值 34.9 与进入阈值 86.8 之间）：保持动态制动且比例衰减，积分继续冻结。 */
+    motor.left_mm_s = 166.0f;
+    motor.right_mm_s = 166.0f;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    cmd = SpeedControl_UpdateCommand(&ctrl, &b1, (WheelSpeed){118.0f, 118.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DYNAMIC);
+    assert(cmd.left.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    assert(cmd.left.duty_percent >= b1.brake.dyn_min_percent && cmd.left.duty_percent < 100.0f);
+    assert(ctrl.left.integral_percent == frozen_integral);
+
+    /* 轮速降至 148 mm/s（超速 30 <= 34.9 mm/s）：退出动态制动，无扰恢复正向驱动。 */
+    motor.left_mm_s = 148.0f;
+    motor.right_mm_s = 148.0f;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    cmd = SpeedControl_UpdateCommand(&ctrl, &b1, (WheelSpeed){118.0f, 118.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DRIVE);
+    assert(cmd.left.mode == WHEEL_ACT_DRIVE_FAST_DECAY && cmd.left.duty_percent > 0.0f);
+
+    /* 验证默认 8 ms 滤波 + 自适应门槛可抑制直道 480 -> 540 mm/s 量化毛刺，不误刹。 */
+    SpeedControl filt_ctrl = {.last_sample_ms = 0u};
+    filt_ctrl.left.target_mm_s = 480.0f;
+    filt_ctrl.right.target_mm_s = 480.0f;
+    filt_ctrl.left.measured_mm_s = 480.0f;
+    filt_ctrl.right.measured_mm_s = 480.0f;
+    MotorStatus glitch = {.speed_sample_ms = SPEED_PERIOD_MS, .left_mm_s = 540.0f, .right_mm_s = 540.0f};
+    cmd = SpeedControl_UpdateCommand(&filt_ctrl, &default_speed_profile, (WheelSpeed){480.0f, 480.0f}, &glitch, 100.0f);
+    assert(filt_ctrl.left.brake_state == WHEEL_BRAKE_STATE_DRIVE);
+    assert(cmd.left.mode == WHEEL_ACT_DRIVE_FAST_DECAY);
+
+    /* 验证方案 B2（驱-刹混合慢衰减）：高目标轻超速保留少量驱-刹混合，严重超速直接降到 0% 满刹。 */
+    SpeedProfile b2 = default_speed_profile;
+    b2.brake.mode = SPEED_BRAKE_SLOW_DECAY_MIX;
+    b2.filter_tau_ms = 0.0f;
+    assert(SpeedControl_IsConfigured(&b2));
+    ctrl = (SpeedControl){.last_sample_ms = 0u};
+    ctrl.left.target_mm_s = 375.0f;
+    ctrl.right.target_mm_s = 375.0f;
+    motor = (MotorStatus){.speed_sample_ms = SPEED_PERIOD_MS, .left_mm_s = 375.0f, .right_mm_s = 375.0f};
+    cmd = SpeedControl_UpdateCommand(&ctrl, &b2, (WheelSpeed){240.0f, 118.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_SLOW_DECAY);
+    assert(cmd.left.mode == WHEEL_ACT_DRIVE_SLOW_DECAY && cmd.left.duty_percent >= 0.0f && cmd.left.duty_percent < 10.0f);
+    assert(ctrl.right.brake_state == WHEEL_BRAKE_STATE_SLOW_DECAY);
+    assert(cmd.right.mode == WHEEL_ACT_DRIVE_SLOW_DECAY && cmd.right.duty_percent == 0.0f);
+}
+
+static void TestSpeedBrakeReverse(void)
+{
+    SpeedProfile bad_rev = default_speed_profile;
+    bad_rev.brake.mode = SPEED_BRAKE_REVERSE_LIMITED;
+    bad_rev.brake.rev_max_percent = CAR_BRAKE_REV_ABS_MAX_PERCENT + 1.0f;
+    assert(!SpeedControl_IsConfigured(&bad_rev));
+
+    SpeedProfile rev = default_speed_profile;
+    rev.brake.mode = SPEED_BRAKE_REVERSE_LIMITED;
+    rev.filter_tau_ms = 0.0f;
+    assert(SpeedControl_IsConfigured(&rev));
+
+    SpeedControl ctrl = {.last_sample_ms = 0u};
+    ctrl.left.target_mm_s = 800.0f;
+    ctrl.left.integral_percent = 6.0f;
+    MotorStatus motor = {.speed_sample_ms = 0u, .left_mm_s = 800.0f, .right_mm_s = 800.0f};
+
+    /* 严重超速（800 -> 200 mm/s, 超速 600 >= 220 且车速 > 180）：按斜率受限渐增反向转矩，不超上限。 */
+    float prev_rev = 0.0f;
+    for (unsigned step = 0; step < 24u; ++step) {
+        motor.speed_sample_ms += SPEED_PERIOD_MS;
+        MotorCommand cmd = SpeedControl_UpdateCommand(&ctrl, &rev, (WheelSpeed){200.0f, 800.0f}, &motor, 100.0f);
+        assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_REVERSE);
+        assert(cmd.left.mode == WHEEL_ACT_REVERSE_SLOW_DECAY && cmd.left.duty_percent > 0.0f);
+        float mag = cmd.left.duty_percent;
+        assert(ctrl.left.pwm_percent == -mag);
+        assert(mag <= rev.brake.rev_max_percent + 0.001f);
+        assert(mag - prev_rev <= rev.brake.rev_slew_percent_per_s * 0.005f + 0.01f);
+        assert(ctrl.left.integral_percent == 6.0f);
+        prev_rev = mag;
+    }
+
+    /* 超过 rev_max_duration_ms (120 ms = 24*5 ms) 后必须自动退出反向制动，回落到动态制动并进入冷却。 */
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    MotorCommand cooled = SpeedControl_UpdateCommand(&ctrl, &rev, (WheelSpeed){200.0f, 800.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DYNAMIC);
+    assert(cooled.left.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    assert(ctrl.left.reverse_cooldown_ms == rev.brake.rev_cooldown_ms);
+
+    /* 低速保护：即便冷却完毕且目标为 0，若轮速 <= rev_min_speed_mm_s，绝不允许输出反向占空比。 */
+    ctrl.left.reverse_cooldown_ms = 0u;
+    motor.left_mm_s = rev.brake.rev_min_speed_mm_s;
+    motor.speed_sample_ms += SPEED_PERIOD_MS;
+    MotorCommand low_spd = SpeedControl_UpdateCommand(&ctrl, &rev, (WheelSpeed){0.0f, 800.0f}, &motor, 100.0f);
+    assert(ctrl.left.brake_state == WHEEL_BRAKE_STATE_DYNAMIC);
+    assert(low_spd.left.mode == WHEEL_ACT_DYNAMIC_BRAKE && low_spd.left.duty_percent == 100.0f);
+}
+
+static void TestStepTestApplication(void)
+{
+    SpeedProfile dyn_profile = default_speed_profile;
+    dyn_profile.brake.mode = SPEED_BRAKE_DYNAMIC_PWM;
+    GPIOA->levels |= L1_Pin | R1_Pin;
+    GPIOB->levels |= PROBE_KEY_Pin | L2_Pin | L3_Pin | L4_Pin | R4_Pin | R3_Pin | R2_Pin;
+    App_Init(0, TRACK_DRIVE_STEP_TEST, &dyn_profile);
+    StepApp(400, 0, false);
+    assert(App_Status()->state == CAR_IDLE && !Motor_Read()->run_request);
+
+    GPIOB->levels |= RUN_EN_Pin;
+    StepApp(450, 0, true);
+    assert(App_Status()->state == CAR_TRACKING && Motor_Read()->run_request);
+    uint32_t started = App_Status()->state_entered_ms;
+
+    /* 模拟高速运行到 1050 ms（进入 STEP_TEST_HIGH_TO_CURVE 减速段），给编码器高速脉冲触发动态制动。 */
+    while (mock_tick < started + 1150u) {
+        ++mock_tick;
+        if (mock_tick % ENCODER_PERIOD_MS == 0u) {
+            /* 每 5 ms 13 counts ≈ 732 mm/s > 220 mm/s 目标，应触发动态制动。 */
+            htim3.Instance->CNT += 13 * CAR_LEFT_ENCODER_SIGN;
+            htim4.Instance->CNT += 13 * CAR_RIGHT_ENCODER_SIGN;
+        }
+        App_Update();
+    }
+    assert(App_Status()->state == CAR_TRACKING);
+    assert(Motor_Read()->command.left.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    assert(Motor_Read()->command.right.mode == WHEEL_ACT_DYNAMIC_BRAKE);
+    assert(App_TelemetrySummary()->dyn_brake_ms_l > 0u && App_TelemetrySummary()->dyn_brake_ms_r > 0u);
+    assert(App_TelemetrySummary()->active_brake_mode == SPEED_BRAKE_DYNAMIC_PWM);
+
+    /* 跑完 2700 ms 自动双高制动并进入 CAR_FINISHED。 */
+    StepApp(started + 2710u, 0, true);
+    assert(App_Status()->state == CAR_FINISHED && App_Status()->reason == CAR_REASON_COMPLETE);
+    assert(Motor_Read()->braking && Motor_Read()->run_request && !App_Status()->optical_on);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"startup",TestStartup},{"infrared",TestInfrared},{"tracking",TestTracking},{"encoder",TestEncoder},
-        {"motor_pwm",TestMotorPwm},{"ranging",TestRange},{"parking",TestParking},
+        {"motor_pwm",TestMotorPwm},{"motor_brake_modes",TestMotorBrakeModes},{"ranging",TestRange},{"parking",TestParking},
         {"tracking_without_ultrasonic_stop",TestTrackingWithoutUltrasonicStop},
         {"encoder_progress_timeout",TestEncoderProgressTimeout},
-        {"speed_tracking",TestSpeedTracking},{"speed_control",TestSpeedControl},{"speed_application",TestSpeedApplication},
+        {"speed_tracking",TestSpeedTracking},{"speed_control",TestSpeedControl},
+        {"speed_brake_dynamic",TestSpeedBrakeDynamic},{"speed_brake_reverse",TestSpeedBrakeReverse},
+        {"speed_application",TestSpeedApplication},
         {"tracking_rejects_all_black",TestTrackingRejectsAllBlack},
         {"straight_speed_application",TestStraightSpeedApplication},
+        {"step_test_application",TestStepTestApplication},
         {"default_speed_application",TestDefaultSpeedApplication},
         {"calibration",TestCalibration},{"calibration_abort",TestCalibrationAbort},
         {"target_geometry",TestTargetGeometry},{"target_failures",TestTargetFailures},

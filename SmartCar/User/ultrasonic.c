@@ -15,9 +15,11 @@ static uint32_t last_trigger_ms, trigger_counter_us;
 static int16_t active_angle_deg;
 static unsigned bad_frames, clean_frames;
 static bool active, ready, sensor_fault;
+static volatile UltrasonicDiag ultrasonic_diag;
 
 bool Ultrasonic_Init(void)
 {
+    ultrasonic_diag = (UltrasonicDiag){0};
     ready = HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1) == HAL_OK &&
             HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_2) == HAL_OK;
     if (!ready) {
@@ -63,6 +65,11 @@ RangeReading Ultrasonic_Decode(uint32_t rise_us, uint32_t fall_us)
 
 static void Publish(RangeReading result, uint32_t now_ms)
 {
+    if (result.state == RANGE_VALID) {
+        ++ultrasonic_diag.valid_cnt;
+    } else if (result.state == RANGE_NO_ECHO) {
+        ++ultrasonic_diag.no_echo_cnt;
+    }
     if (result.state == RANGE_VALID || result.state == RANGE_NO_ECHO) {
         bad_frames = 0;
         if (clean_frames < RANGE_CLEAN_FRAMES) {
@@ -97,6 +104,7 @@ static void StartFrame(uint32_t now_ms, int16_t angle_deg)
     last_trigger_ms = now_ms;
     active_angle_deg = angle_deg;
     if (HAL_GPIO_ReadPin(MCU_ECHO_GPIO_Port, MCU_ECHO_Pin) == GPIO_PIN_SET) {
+        ++ultrasonic_diag.stuck_high_cnt;
         Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
         return;
     }
@@ -141,13 +149,22 @@ void Ultrasonic_Update(uint32_t now_ms, int16_t angle_deg)
         if (phase == CAP_DONE) {
             uint32_t rise_delay_us = rise_us - trigger_counter_us;
             if (rise_delay_us <= RANGE_FRAME_TIMEOUT_MS * 1000u) {
-                Publish(Ultrasonic_Decode(rise_us, fall_us), now_ms);
+                RangeReading decoded = Ultrasonic_Decode(rise_us, fall_us);
+                if (decoded.state == RANGE_BAD_PULSE) {
+                    ++ultrasonic_diag.bad_width_cnt;
+                    ultrasonic_diag.last_bad_pulse_us = decoded.pulse_us;
+                }
+                Publish(decoded, now_ms);
             } else {
+                ++ultrasonic_diag.bad_width_cnt;
+                ultrasonic_diag.last_bad_pulse_us = rise_delay_us;
                 Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
             }
         } else if (phase == CAP_BAD) {
+            ++ultrasonic_diag.cap_bad_cnt;
             Publish((RangeReading){.state=RANGE_BAD_PULSE}, now_ms);
         } else if (expired) {
+            ++ultrasonic_diag.timeout_cnt;
             Publish((RangeReading){.state=RANGE_TIMEOUT}, now_ms);
         }
     }
@@ -164,4 +181,9 @@ RangeReading Ultrasonic_Read(uint32_t now_ms)
         reading.distance_mm = 0;
     }
     return reading;
+}
+
+const UltrasonicDiag *Ultrasonic_Diag(void)
+{
+    return (const UltrasonicDiag *)&ultrasonic_diag;
 }
